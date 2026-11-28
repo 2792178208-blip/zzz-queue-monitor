@@ -11,7 +11,7 @@
 > Unofficial tool, not affiliated with miHoYo. *Zenless Zone Zero* and *Zenless Zone Zero Cloud* are trademarks of miHoYo.
 > This tool only **observes and notifies**. It does not bypass the queue, modify the game, or automate anything.
 
-![Settings window](docs/settings.png)
+![Settings window](docs/en/settings.png)
 
 ## Why
 
@@ -28,10 +28,11 @@ During peak hours the cloud queue can be one or two hours long. You want to go d
 - **Follow the game**: a LaunchAgent watchdog starts monitoring when the game launches and stops it when the game quits. Starts at login.
 - **Dashboard**: status card with queue position, live log, and buttons for check-now / test alert / settings / open log.
 - **No third-party dependencies**: ScreenCaptureKit, Vision, AppKit, UserNotifications only.
+- **Bilingual UI**: follows the system language (Chinese/English) and can be switched in Settings.
 
 | Dashboard | Floating panel |
 |---|---|
-| ![Dashboard](docs/main.png) | ![Panel](docs/alert.png) |
+| ![Dashboard](docs/en/main.png) | ![Panel](docs/en/alert.png) |
 
 ## Requirements
 
@@ -87,6 +88,7 @@ The menu-bar icon reflects the state: ⏳ queueing / 🎮 in game / ❓ window n
 | **Notification permission** | Shows current authorization, with buttons to request or open System Settings |
 | **Follow the game** | Start monitoring when the game launches, stop when it quits (LaunchAgent, starts at login) |
 | **Prevent idle sleep** | On by default: keeps the Mac from idle-sleeping while monitoring (closing the lid still sleeps). Turn off to save power |
+| **Language** | Auto (follow system) / 中文 / English; click Restart in Settings to apply |
 
 Settings are stored in `~/Library/Preferences/<bundle-id>.plist`.
 

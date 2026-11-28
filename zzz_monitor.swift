@@ -23,6 +23,27 @@ import ScreenCaptureKit
 import UserNotifications
 import Vision
 
+// MARK: - 本地化（中文 / English，跟随系统或手动选择）
+
+enum AppLang: String { case zh, en }
+
+/// 轻量本地化：字符串直接写在中英文两版里，不依赖 .lproj 资源，改文案时一眼能对照。
+/// 优先级：环境变量 ZZZ_LANG（截图/调试用）> 设置里的 app.language > 系统首选语言。
+final class L10n {
+    static var lang: AppLang = {
+        if let env = ProcessInfo.processInfo.environment["ZZZ_LANG"],
+           let l = AppLang(rawValue: env) { return l }
+        let mode = UserDefaults.standard.string(forKey: "app.language") ?? "auto"
+        if let l = AppLang(rawValue: mode) { return l }
+        let pref = Locale.preferredLanguages.first ?? "en"
+        return pref.hasPrefix("zh") ? .zh : .en
+    }()
+    static var isEN: Bool { lang == .en }
+}
+
+/// t(中文, English)
+func t(_ zh: String, _ en: String) -> String { L10n.lang == .zh ? zh : en }
+
 // MARK: - 关键词与状态
 
 /// 运行时应用标识：从 Info.plist 读取，源码中不再硬编码作者命名空间。
@@ -50,10 +71,10 @@ enum ScreenState: Equatable, CustomStringConvertible {
 
     var description: String {
         switch self {
-        case .queueing:     return "排队中"
-        case .launcherHome: return "启动器主页"
-        case .game:         return "游戏画面"
-        case .unreadable:   return "无可读文字"
+        case .queueing:     return t("排队中", "Queueing")
+        case .launcherHome: return t("启动器主页", "Launcher home")
+        case .game:         return t("游戏画面", "Game screen")
+        case .unreadable:   return t("无可读文字", "No readable text")
         }
     }
 }
@@ -231,12 +252,12 @@ func findGameWindow(filter: String) -> GameWindow? {
 }
 
 func windowCandidatesSummary() -> String {
-    guard !layer0Windows().isEmpty else { return "（无）" }
+    guard !layer0Windows().isEmpty else { return t("（无）", "(none)") }
     return layer0Windows().prefix(15).map { w in
         let owner = w[kCGWindowOwnerName as String] as? String ?? "?"
         let title = w[kCGWindowName as String] as? String ?? ""   // 无屏幕录制权限时标题可能为空
-        return "\(owner)/「\(title)」"
-    }.joined(separator: "、")
+        return t("\(owner)/「\(title)」", "\(owner)/\"\(title)\"")
+    }.joined(separator: t("、", ", "))
 }
 
 // MARK: - 后台截图（不抢焦点）
@@ -330,12 +351,12 @@ enum AppNotifications {
 
     static func describe(_ s: UNAuthorizationStatus) -> String {
         switch s {
-        case .authorized:    return "已允许"
-        case .denied:        return "已拒绝"
-        case .notDetermined: return "尚未询问"
-        case .provisional:   return "临时授权"
-        case .ephemeral:     return "临时会话授权"
-        @unknown default:    return "未知状态(\(s.rawValue))"
+        case .authorized:    return t("已允许", "allowed")
+        case .denied:        return t("已拒绝", "denied")
+        case .notDetermined: return t("尚未询问", "not asked yet")
+        case .provisional:   return t("临时授权", "provisional")
+        case .ephemeral:     return t("临时会话授权", "ephemeral")
+        @unknown default:    return t("未知状态(\(s.rawValue))", "unknown(\(s.rawValue))")
         }
     }
 
@@ -356,14 +377,15 @@ enum AppNotifications {
         center.getNotificationSettings { s in store(s.authorizationStatus) }
         center.requestAuthorization(options: [.alert, .sound]) { granted, error in
             if let error {
-                log("🔔 通知授权请求失败: \(error.localizedDescription)")
+                log(t("🔔 通知授权请求失败: \(error.localizedDescription)", "🔔 Notification authorization failed: \(error.localizedDescription)"))
             }
             center.getNotificationSettings { s in
                 store(s.authorizationStatus, error: error?.localizedDescription)
                 log(granted ? "🔔 通知权限：已授权（横幅可用）"
                             : "🔔 通知权限：未授权（横幅不可用，提醒会自动改用弹窗）")
                 if !granted {
-                    log("   如需横幅：系统设置 › 通知 ›「云绝区零排队监控」→ 允许通知（应用内设置窗口有直达按钮）")
+                    log(t("   如需横幅：系统设置 › 通知 ›「云绝区零排队监控」→ 允许通知（应用内设置窗口有直达按钮）",
+                      "   To enable banners: System Settings › Notifications › ZZZ Queue Monitor → Allow (there is a shortcut in the app's Settings)"))
                 }
             }
         }
@@ -392,13 +414,14 @@ enum AppNotifications {
     @MainActor
     static func requestAgain() {
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { granted, error in
-            if let error { log("🔔 重新请求通知权限失败: \(error.localizedDescription)") }
+            if let error { log(t("🔔 重新请求通知权限失败: \(error.localizedDescription)", "🔔 Re-requesting notification permission failed: \(error.localizedDescription)")) }
             UNUserNotificationCenter.current().getNotificationSettings { s in
                 store(s.authorizationStatus, error: error?.localizedDescription)
                 if granted {
-                    log("🔔 通知权限：已授权（横幅可用）")
+                    log(t("🔔 通知权限：已授权（横幅可用）", "🔔 Notifications: allowed (banners available)"))
                 } else {
-                    log("🔔 仍无通知权限（\(describe(s.authorizationStatus))）→ 打开系统设置")
+                    log(t("🔔 仍无通知权限（\(describe(s.authorizationStatus))）→ 打开系统设置",
+                          "🔔 Still no notification permission (\(describe(s.authorizationStatus))) → opening System Settings"))
                     DispatchQueue.main.async { openSystemSettings() }
                 }
             }
@@ -423,7 +446,8 @@ enum AppNotifications {
         if sound { content.sound = UNNotificationSound.default }
         let req = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
         UNUserNotificationCenter.current().add(req) { error in
-            if let error { log("⚠️ 系统通知投递失败: \(error.localizedDescription)（弹窗提醒不受影响）") }
+            if let error { log(t("⚠️ 系统通知投递失败: \(error.localizedDescription)（弹窗提醒不受影响）",
+                                       "⚠️ Failed to deliver a system notification: \(error.localizedDescription) (panel alerts are unaffected)")) }
         }
     }
 }
@@ -458,9 +482,9 @@ enum NotifyStyle: String {
 
     var description: String {
         switch self {
-        case .banner: return "横幅"
-        case .alert:  return "弹窗"
-        case .both:   return "横幅+弹窗"
+        case .banner: return t("横幅", "Banner")
+        case .alert:  return t("弹窗", "Panel")
+        case .both:   return t("横幅+弹窗", "Banner + Panel")
         }
     }
 }
@@ -522,6 +546,11 @@ final class Settings {
         get { max(5, min(120, d.object(forKey: "fast.interval") as? Int ?? 30)) }
         set { d.set(max(5, min(120, newValue)), forKey: "fast.interval") }
     }
+    /// 界面语言：auto / zh / en（切换后需重启应用）
+    var languageMode: String {
+        get { d.string(forKey: "app.language") ?? "auto" }
+        set { d.set(newValue, forKey: "app.language") }
+    }
     var intervalEffective: Int {
         if let s = sessionInterval { return max(5, min(600, s)) }
         return max(15, min(300, storedInterval))
@@ -548,7 +577,8 @@ func deliverNotification(title: String, message: String) {
             notifyBanner(title: title, message: message, sound: sound)
         } else {
             BannerAlert.shared.show(title: title, message: message)
-            log("⚠️ 系统横幅未授权 → 已改用自绘横幅提醒（系统设置 › 通知 可开启系统横幅）")
+            log(t("⚠️ 系统横幅未授权 → 已改用自绘横幅提醒（系统设置 › 通知 可开启系统横幅）",
+                      "⚠️ Banners not authorized → using the self-drawn banner (enable banners in System Settings › Notifications)"))
             if sound { playGlassSound() }
         }
     case .alert:
@@ -558,7 +588,8 @@ func deliverNotification(title: String, message: String) {
             notifyBanner(title: title, message: message, sound: sound)
             SuccessAlert.shared.show(title: title, message: message, sound: false)  // 横幅已发声
         } else {
-            log("⚠️ 系统横幅未授权 → 本次由弹窗兜底（系统设置 › 通知 可开启系统横幅）")
+            log(t("⚠️ 系统横幅未授权 → 本次由弹窗兜底（系统设置 › 通知 可开启系统横幅）",
+                      "⚠️ Banners not authorized → falling back to the panel (enable banners in System Settings › Notifications)"))
             SuccessAlert.shared.show(title: title, message: message, sound: sound)
         }
     }
@@ -600,7 +631,7 @@ final class BannerAlert: NSObject {
         icon.font = .systemFont(ofSize: 26)
         icon.frame = NSRect(x: 14, y: 40, width: 40, height: 34)
 
-        let title = NSTextField(labelWithString: "云·绝区零 排队成功 🎮")
+        let title = NSTextField(labelWithString: t("云·绝区零 排队成功 🎮", "ZZZ Cloud · Queue complete 🎮"))
         title.font = .systemFont(ofSize: 13, weight: .semibold)
         title.textColor = .labelColor
         title.frame = NSRect(x: 60, y: 50, width: 268, height: 20)
@@ -651,8 +682,8 @@ final class BannerAlert: NSObject {
 
     func renderSnapshot(to path: String) {
         let p = makePanel()
-        titleLabel?.stringValue = "云·绝区零 排队成功 🎮"
-        messageLabel?.stringValue = "已进入游戏，快去登录吧！（前方 279 位）"
+        titleLabel?.stringValue = t("云·绝区零 排队成功 🎮", "ZZZ Cloud · Queue complete 🎮")
+        messageLabel?.stringValue = t("已进入游戏，快去登录吧！（前方 279 位）", "You are in — go log in! (279 ahead)")
         p.contentView?.layoutSubtreeIfNeeded()
         if let v = p.contentView { snapshotPNG(of: v, to: path) }
     }
@@ -695,7 +726,7 @@ final class SuccessAlert: NSObject {
         let msg = NSTextField(wrappingLabelWithString: "")
         msg.font = NSFont.systemFont(ofSize: 12)
         msg.frame = NSRect(x: 66, y: 36, width: 298, height: 58)
-        let btn = NSButton(title: "知道了", target: self, action: #selector(dismiss))
+        let btn = NSButton(title: t("知道了", "OK"), target: self, action: #selector(dismiss))
         btn.bezelStyle = .rounded
         btn.frame = NSRect(x: 282, y: 6, width: 86, height: 26)
         btn.keyEquivalent = "\r"
@@ -743,8 +774,8 @@ final class SuccessAlert: NSObject {
     /// 供 --ui-snapshot 离屏渲染，不显示到屏幕上
     func renderSnapshot(to path: String) {
         let p = makePanel()
-        p.title = "云·绝区零 排队成功 🎮"
-        messageLabel?.stringValue = "已进入游戏，快去登录吧！（最后一次排队：前方 279 位）"
+        p.title = t("云·绝区零 排队成功 🎮", "ZZZ Cloud · Queue complete 🎮")
+        messageLabel?.stringValue = t("已进入游戏，快去登录吧！（最后一次排队：前方 279 位）", "You are in — go log in! (last seen: 279 ahead)")
         p.contentView?.layoutSubtreeIfNeeded()
         if let v = p.contentView { snapshotPNG(of: v, to: path) }
     }
@@ -803,13 +834,13 @@ enum GameFollow {
         let gui = "gui/\(getuid())"
         _ = launchctl(["bootout", "\(gui)/\(label)"])   // 忽略“未加载”报错，确保干净重建
         _ = launchctl(["bootstrap", gui, plistURL.path])
-        log("🔗 联动看门狗已安装并启动（LaunchAgent: \(label)）")
+        log(t("🔗 联动看门狗已安装并启动（LaunchAgent: \(label)）", "🔗 Follow-the-game watchdog installed and started (LaunchAgent: \(label))"))
     }
 
     static func uninstall() {
         _ = launchctl(["bootout", "gui/\(getuid())/\(label)"])
         try? FileManager.default.removeItem(at: plistURL)
-        log("🔗 联动看门狗已卸载（游戏开关不再联动）")
+        log(t("🔗 联动看门狗已卸载（游戏开关不再联动）", "🔗 Watchdog uninstalled (no more follow-the-game)"))
     }
 }
 
@@ -872,9 +903,9 @@ func runWatchdog() {
         p.executableURL = Bundle.main.executableURL
         do {
             try p.run()
-            log("🚀 已直接启动监控")
+            log(t("🚀 已直接启动监控", "🚀 Monitor launched directly"))
         } catch {
-            log("❌ 启动监控失败: \(error.localizedDescription)")
+            log(t("❌ 启动监控失败: \(error.localizedDescription)", "❌ Failed to launch the monitor: \(error.localizedDescription)"))
         }
     }
     func quitMonitor() {
@@ -885,25 +916,25 @@ func runWatchdog() {
 
     if NSWorkspace.shared.runningApplications.contains(where: isGame) {
         if monitorProcessAlive() {
-            log("👀 看门狗启动：云绝区零在运行，监控已运行 → 无需拉起")
+            log(t("👀 看门狗启动：云绝区零在运行，监控已运行 → 无需拉起", "👀 Watchdog: game is running and the monitor is alive → nothing to do"))
         } else {
-            log("👀 看门狗启动：云绝区零在运行，监控未运行 → 直接启动监控")
+            log(t("👀 看门狗启动：云绝区零在运行，监控未运行 → 直接启动监控", "👀 Watchdog: game is running but the monitor is not → launching it"))
             launchMonitor()
         }
     } else {
-        log("👀 看门狗启动：等待云绝区零打开…")
+        log(t("👀 看门狗启动：等待云绝区零打开…", "👀 Watchdog started: waiting for the game to launch…"))
     }
     let center = NSWorkspace.shared.notificationCenter
     center.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { note in
         guard let a = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
               isGame(a) else { return }
-        log("👀 检测到云绝区零启动 → 直接启动监控")
+        log(t("👀 检测到云绝区零启动 → 直接启动监控", "👀 Game launched → starting the monitor"))
         launchMonitor()
     }
     center.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { note in
         guard let a = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
               isGame(a) else { return }
-        log("👋 检测到云绝区零退出 → 同步关闭监控")
+        log(t("👋 检测到云绝区零退出 → 同步关闭监控", "👋 Game quit → stopping the monitor"))
         quitMonitor()
     }
     // 自愈：游戏在运行但监控不在时，定期补拉起（直接启动，每 15 秒直到成功）。
@@ -919,7 +950,8 @@ func runWatchdog() {
             return
         }
         missingCycles += 1
-        log("👀 监控未在运行（游戏运行中）→ 直接启动监控（第 \(missingCycles) 次）")
+        log(t("👀 监控未在运行（游戏运行中）→ 直接启动监控（第 \(missingCycles) 次）",
+                  "👀 Monitor is not running while the game is → launching it (attempt \(missingCycles))"))
         launchMonitor()
     }
     RunLoop.main.run()   // 纯 RunLoop：驱动 Timer 与 NSWorkspace 通知，不注册为应用
@@ -963,9 +995,9 @@ enum NotificationMock {
         path.fill()
         NSAttributedString(string: "⏳", attributes: [.font: NSFont.systemFont(ofSize: compact ? 16 : 20)])
             .draw(at: NSPoint(x: card.minX + 10, y: card.midY - (compact ? 9 : 12)))
-        text("云·绝区零 排队成功 🎮", size: compact ? 8.5 : 10, weight: .semibold, color: .white,
+        text(t("云·绝区零 排队成功 🎮", "ZZZ Cloud · Queue complete 🎮"), size: compact ? 8.5 : 10, weight: .semibold, color: .white,
              at: NSPoint(x: card.minX + (compact ? 30 : 38), y: card.maxY - (compact ? 16 : 19)))
-        text("已进入游戏，快去登录吧！", size: compact ? 7.5 : 9, color: NSColor(white: 1, alpha: 0.75),
+        text(t("已进入游戏，快去登录吧！", "You are in — go log in!"), size: compact ? 7.5 : 9, color: NSColor(white: 1, alpha: 0.75),
              at: NSPoint(x: card.minX + (compact ? 30 : 38), y: card.maxY - (compact ? 28 : 34)))
     }
 
@@ -982,15 +1014,15 @@ enum NotificationMock {
             c.setFill()
             NSBezierPath(ovalIn: NSRect(x: card.minX + 9 + CGFloat(i) * 12, y: card.maxY - 14, width: 7, height: 7)).fill()
         }
-        text("云·绝区零 排队成功 🎮", size: compact ? 9 : 10.5, weight: .semibold, color: .black,
+        text(t("云·绝区零 排队成功 🎮", "ZZZ Cloud · Queue complete 🎮"), size: compact ? 9 : 10.5, weight: .semibold, color: .black,
              at: NSPoint(x: card.minX + 12, y: card.maxY - (compact ? 32 : 36)))
-        text("已进入游戏，快去登录吧！", size: compact ? 8 : 9, color: NSColor(white: 0.25, alpha: 1),
+        text(t("已进入游戏，快去登录吧！", "You are in — go log in!"), size: compact ? 8 : 9, color: NSColor(white: 0.25, alpha: 1),
              at: NSPoint(x: card.minX + 12, y: card.maxY - (compact ? 46 : 52)))
         let btn = NSRect(x: card.maxX - 60, y: card.minY + 8, width: 50, height: 18)
         let bp = NSBezierPath(roundedRect: btn, xRadius: 4, yRadius: 4)
         NSColor.controlAccentColor.setFill()
         bp.fill()
-        text("知道了", size: 9, color: .white, at: NSPoint(x: btn.minX + 12, y: btn.minY + 4))
+        text(t("知道了", "OK"), size: 9, color: .white, at: NSPoint(x: btn.minX + 12, y: btn.minY + 4))
     }
 }
 
@@ -1045,7 +1077,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     private func makeWindow() -> NSWindow {
         let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 486),
                          styleMask: [.titled, .closable], backing: .buffered, defer: false)
-        w.title = "云绝区零排队监控 · 设置"
+        w.title = t("云绝区零排队监控 · 设置", "ZZZ Queue Monitor · Settings")
         w.isReleasedWhenClosed = false
         w.delegate = self
         build(w.contentView!)
@@ -1061,13 +1093,14 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     private func authText() -> String {
         switch AppNotifications.status {
         case .authorized, .provisional:
-            return "✅ 已允许通知，横幅可用"
+            return t("✅ 已允许通知，横幅可用", "✅ Notifications allowed, banners available")
         case .denied:
-            return "❌ 通知已被拒绝：横幅不可用（提醒会自动改用弹窗，不会漏）"
+            return t("❌ 通知已被拒绝：横幅不可用（提醒会自动改用弹窗，不会漏）",
+                       "❌ Notifications denied: banners unavailable (alerts fall back to a panel)")
         case .notDetermined:
-            return "⏳ 尚未授权：点「请求权限」开启横幅"
+            return t("⏳ 尚未授权：点「请求权限」开启横幅", "⏳ Not authorized yet: click Request to enable banners")
         default:
-            return "⚠️ 通知状态未知：横幅可能不可用"
+            return t("⚠️ 通知状态未知：横幅可能不可用", "⚠️ Unknown authorization: banners may be unavailable")
         }
     }
 
@@ -1105,16 +1138,19 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
 
     private func captionText(_ style: NotifyStyle) -> String {
         switch style {
-        case .banner: return "示意图：系统横幅 —— 屏幕右上角滑出，数秒后自动收起（可在通知中心回看）"
-        case .alert:  return "示意图：浮动弹窗 —— 置顶显示、不自动消失，点「知道了」关闭（挂机防错过）"
-        case .both:   return "示意图：横幅 + 弹窗同时出现，双保险"
+        case .banner: return t("示意图：系统横幅 —— 屏幕右上角滑出，数秒后自动收起（可在通知中心回看）",
+                               "Preview: system banner — slides in at the top-right and auto-dismisses (still in Notification Center)")
+        case .alert:  return t("示意图：浮动弹窗 —— 置顶显示、不自动消失，点「知道了」关闭（挂机防错过）",
+                               "Preview: floating panel — always on top, stays until dismissed (hard to miss)")
+        case .both:   return t("示意图：横幅 + 弹窗同时出现，双保险",
+                               "Preview: banner + panel together, double coverage")
         }
     }
 
     private func build(_ root: NSView) {
         let s = Settings.shared
 
-        let styleSeg = NSSegmentedControl(labels: ["横幅", "弹窗", "横幅+弹窗"],
+        let styleSeg = NSSegmentedControl(labels: [t("横幅", "Banner"), t("弹窗", "Panel"), t("横幅+弹窗", "Banner + Panel")],
                                           trackingMode: .selectOne, target: self,
                                           action: #selector(styleChanged(_:)))
         styleSeg.selectedSegment = [NotifyStyle.banner, .alert, .both].firstIndex(of: s.notifyStyle) ?? 0
@@ -1129,23 +1165,23 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
 
         caption = note(captionText(s.notifyStyle))
 
-        let soundBtn = NSButton(checkboxWithTitle: "提示音（提醒时播放 Glass 音效）",
+        let soundBtn = NSButton(checkboxWithTitle: t("提示音（提醒时播放 Glass 音效）", "Sound (Glass effect on alerts)"),
                                 target: self, action: #selector(soundChanged(_:)))
         soundBtn.state = s.soundOn ? .on : .off
 
-        intervalLabel = NSTextField(labelWithString: "\(s.intervalEffective) 秒")
+        intervalLabel = NSTextField(labelWithString: "\(s.intervalEffective) " + t("秒", "s"))
         intervalSlider = NSSlider(value: Double(s.intervalEffective), minValue: 15, maxValue: 300,
                                   target: self, action: #selector(intervalChanged(_:)))
         intervalSlider.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([intervalSlider.widthAnchor.constraint(equalToConstant: 150)])
-        let applyBtn = NSButton(title: "应用更改", target: self, action: #selector(applyIntervalTapped))
+        let applyBtn = NSButton(title: t("应用更改", "Apply"), target: self, action: #selector(applyIntervalTapped))
         applyBtn.bezelStyle = .rounded
         applyBtn.controlSize = .small
 
-        let intervalRow = NSStackView(views: [section("识别间隔"), intervalSlider, intervalLabel, applyBtn])
+        let intervalRow = NSStackView(views: [section(t("识别间隔", "Interval")), intervalSlider, intervalLabel, applyBtn])
         intervalRow.spacing = 8
 
-        nearCheckbox = NSButton(checkboxWithTitle: "临近提醒：快到号时额外提醒一次",
+        nearCheckbox = NSButton(checkboxWithTitle: t("临近提醒：快到号时额外提醒一次", "Near-turn alert: one extra alert when you are close"),
                                 target: self, action: #selector(nearToggled(_:)))
         nearCheckbox.state = s.nearAlertEnabled ? .on : .off
 
@@ -1157,13 +1193,13 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         nearStepper.target = self
         nearStepper.action = #selector(nearCountChanged(_:))
         nearStepper.controlSize = .small
-        nearLabel = NSTextField(labelWithString: "前方少于 \(s.nearAlertCount) 位时提醒")
+        nearLabel = NSTextField(labelWithString: t("前方少于 \(s.nearAlertCount) 位时提醒", "Alert when fewer than \(s.nearAlertCount) ahead"))
         nearLabel.font = .systemFont(ofSize: 11)
         nearLabel.textColor = .secondaryLabelColor
         let nearRow = NSStackView(views: [nearStepper, nearLabel])
         nearRow.spacing = 8
 
-        fastCheckbox = NSButton(checkboxWithTitle: "人数少时自动加快识别",
+        fastCheckbox = NSButton(checkboxWithTitle: t("人数少时自动加快识别", "Speed up polling when close"),
                                 target: self, action: #selector(fastToggled(_:)))
         fastCheckbox.state = s.fastEnabled ? .on : .off
 
@@ -1185,9 +1221,9 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         fastIntervalStepper.action = #selector(fastIntervalChanged(_:))
         fastIntervalStepper.controlSize = .small
 
-        let fastLabelA = NSTextField(labelWithString: "少于")
-        let fastLabelB = NSTextField(labelWithString: "位时，每")
-        let fastLabelC = NSTextField(labelWithString: "秒识别一次")
+        let fastLabelA = NSTextField(labelWithString: t("少于", "when <"))
+        let fastLabelB = NSTextField(labelWithString: t("位时，每", "ahead, every"))
+        let fastLabelC = NSTextField(labelWithString: t("秒识别一次", "s"))
         fastThresholdValue = NSTextField(labelWithString: "\(s.fastThreshold)")
         fastIntervalValue = NSTextField(labelWithString: "\(s.fastInterval)")
         for l in [fastLabelA, fastLabelB, fastLabelC, fastThresholdValue!, fastIntervalValue!] {
@@ -1204,16 +1240,25 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
                                           fastLabelC])
         fastRow.spacing = 5
 
-        let followBtn = NSButton(checkboxWithTitle: "跟随云绝区零：游戏打开自动启动监控，退出同步关闭",
+        let followBtn = NSButton(checkboxWithTitle: t("跟随云绝区零：游戏打开自动启动监控，退出同步关闭", "Follow the game: start/stop with it"),
                                  target: self, action: #selector(followChanged(_:)))
         followBtn.state = s.followGame ? .on : .off
 
-        let powerBtn = NSButton(checkboxWithTitle: "监控期间防止 Mac 空闲休眠（合盖仍会睡）",
+        let powerBtn = NSButton(checkboxWithTitle: t("监控期间防止 Mac 空闲休眠（合盖仍会睡）", "Prevent idle sleep while monitoring"),
                                 target: self, action: #selector(powerChanged(_:)))
         powerBtn.state = s.keepAwake ? .on : .off
 
-        let tryBtn = NSButton(title: "试一试当前效果", target: self, action: #selector(tryNotify))
+        let tryBtn = NSButton(title: t("试一试当前效果", "Test current alert"), target: self, action: #selector(tryNotify))
         tryBtn.bezelStyle = .rounded
+
+        let langSeg = NSSegmentedControl(labels: [t("自动", "Auto"), "中文", "English"],
+                                         trackingMode: .selectOne, target: self,
+                                         action: #selector(langChanged(_:)))
+        langSeg.selectedSegment = ["auto", "zh", "en"].firstIndex(of: s.languageMode) ?? 0
+        langSeg.controlSize = .small
+        let restartBtn = NSButton(title: t("重启应用", "Restart"), target: self, action: #selector(restartTapped))
+        restartBtn.bezelStyle = .rounded
+        restartBtn.controlSize = .small
 
         authLabel = NSTextField(labelWithString: authText())
         authLabel.font = .systemFont(ofSize: 11)
@@ -1221,36 +1266,40 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         authLabel.lineBreakMode = .byWordWrapping
         authLabel.preferredMaxLayoutWidth = 368
 
-        let requestBtn = NSButton(title: "请求权限", target: self, action: #selector(requestAuthTapped))
+        let requestBtn = NSButton(title: t("请求权限", "Request"), target: self, action: #selector(requestAuthTapped))
         requestBtn.bezelStyle = .rounded
         requestBtn.controlSize = .small
-        let sysBtn = NSButton(title: "打开系统通知设置", target: self,
+        let sysBtn = NSButton(title: t("打开系统通知设置", "Open notification settings"), target: self,
                               action: #selector(openNotifySettingsTapped))
         sysBtn.bezelStyle = .rounded
         sysBtn.controlSize = .small
 
         let stack = NSStackView(views: [
-            section("提醒方式"),
+            section(t("提醒方式", "Delivery")),
             styleSeg,
             preview,
             caption,
             intervalRow,
-            section("临近提醒"),
+            section(t("临近提醒", "Near-turn alert")),
             nearCheckbox,
             nearRow,
-            note("低于阈值只提醒一次；临近时的识别频率由下方「加速识别」控制。"),
-            section("加速识别"),
+            note(t("低于阈值只提醒一次；临近时的识别频率由下方「加速识别」控制。",
+                   "Fires once per queue; polling speed near the end is controlled by Speed-up below.")),
+            section(t("加速识别", "Speed-up")),
             fastCheckbox,
             fastRow,
-            note("人数进入设定范围后自动提速；不会比基础间隔更慢。"),
+            note(t("人数进入设定范围后自动提速；不会比基础间隔更慢。",
+                   "Polls faster within the range; never slower than the base interval.")),
             soundBtn,
-            section("系统通知权限"),
+            section(t("系统通知权限", "Notification permission")),
             authLabel,
             NSStackView(views: [requestBtn, sysBtn]),
             followBtn,
             powerBtn,
-            note("关闭防休眠可省电，但系统睡着时无法识别（合盖不受本开关控制）。"),
-            NSStackView(views: [tryBtn, note("用当前设置真实发一条提醒")]),
+            note(t("关闭防休眠可省电，但系统睡着时无法识别（合盖不受本开关控制）。",
+                   "Turning it off saves power, but nothing is detected while the Mac sleeps (lid close is unaffected).")),
+            NSStackView(views: [tryBtn, note(t("用当前设置真实发一条提醒", "Fire one real alert with current settings"))]),
+            NSStackView(views: [section(t("语言", "Language")), langSeg, restartBtn]),
         ])
         stack.orientation = .vertical
         stack.alignment = .leading
@@ -1281,7 +1330,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     @objc private func intervalChanged(_ sender: NSSlider) {
         let v = Int((sender.doubleValue / 5).rounded() * 5)
         pendingInterval = v
-        intervalLabel.stringValue = "\(v) 秒（未应用）"
+        intervalLabel.stringValue = "\(v) " + t("秒（未应用）", "s (not applied)")
         intervalLabel.textColor = .systemOrange
     }
 
@@ -1289,9 +1338,9 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         let v = pendingInterval ?? Int(intervalSlider.doubleValue.rounded())
         Settings.shared.storedInterval = v
         pendingInterval = nil
-        intervalLabel.stringValue = "\(v) 秒"
+        intervalLabel.stringValue = "\(v) " + t("秒", "s")
         intervalLabel.textColor = .labelColor
-        log("识别间隔已改为 \(v) 秒（立即生效）")
+        log(t("识别间隔已改为 \(v) 秒（立即生效）", "Interval set to \(v)s (applied immediately)"))
         // 打断当前长睡眠：马上按新间隔跑一轮，主界面同步刷新
         StatusUI.current?.monitor?.requestCheckNow()
         MainWindow.shared.refreshDetail()
@@ -1304,7 +1353,8 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
 
     @objc private func nearCountChanged(_ sender: NSStepper) {
         Settings.shared.nearAlertCount = Int(sender.doubleValue)
-        nearLabel.stringValue = "前方少于 \(Settings.shared.nearAlertCount) 位时提醒"
+        nearLabel.stringValue = t("前方少于 \(Settings.shared.nearAlertCount) 位时提醒",
+                                  "Alert when fewer than \(Settings.shared.nearAlertCount) ahead")
         MainWindow.shared.refreshDetail()
     }
 
@@ -1335,10 +1385,21 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         for l in fastTextLabels { l.textColor = on ? .secondaryLabelColor : .tertiaryLabelColor }
     }
 
+    @objc private func langChanged(_ sender: NSSegmentedControl) {
+        Settings.shared.languageMode = ["auto", "zh", "en"][sender.selectedSegment]
+        log(t("语言已切换，重启应用后生效", "Language saved — restart the app to apply"))
+    }
+
+    @objc private func restartTapped() {
+        relaunchApplication()
+        exit(0)
+    }
+
     @objc private func powerChanged(_ sender: NSButton) {
         Settings.shared.keepAwake = sender.state == .on
         GUIApp.applyPowerSetting()
-        log("电源设置已更新：\(sender.state == .on ? "监控期间防止空闲休眠" : "允许空闲休眠")")
+        log(t("电源设置已更新：\(sender.state == .on ? "监控期间防止空闲休眠" : "允许空闲休眠")",
+              "Power setting updated: \(sender.state == .on ? "prevent idle sleep" : "allow idle sleep")"))
     }
 
     private func updateNearEnabled() {
@@ -1354,8 +1415,10 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     }
 
     @objc private func tryNotify() {
-        deliverNotification(title: "云绝区零监控 · 测试", message: "这就是当前设置的提醒效果 ✅")
-        log("测试提醒已按当前设置发送（\(Settings.shared.notifyStyle.description)）")
+        deliverNotification(title: t("云绝区零监控 · 测试", "ZZZ Queue Monitor · Test"),
+                            message: t("这就是当前设置的提醒效果 ✅", "This is what alerts look like with your current settings ✅"))
+        log(t("测试提醒已按当前设置发送（\(Settings.shared.notifyStyle.description)）",
+              "Test alert sent with current settings (\(Settings.shared.notifyStyle.description))"))
     }
 
     @objc private func requestAuthTapped() {
@@ -1396,7 +1459,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
         let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 460),
                          styleMask: [.titled, .closable, .miniaturizable],
                          backing: .buffered, defer: false)
-        w.title = "云绝区零排队监控"
+        w.title = t("云绝区零排队监控", "ZZZ Queue Monitor")
         w.isReleasedWhenClosed = false
         w.delegate = self
         build(w.contentView!)
@@ -1463,7 +1526,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
             hint.isHidden = true
         } else {
             hint.isHidden = false
-            hint.stringValue = "⚠️ 系统通知未授权：横幅不可用，提醒会自动改用弹窗（设置… 里可一键开启）"
+            hint.stringValue = t("⚠️ 系统通知未授权：横幅不可用，提醒会自动改用弹窗（设置… 里可一键开启）",
+                                 "⚠️ Notifications not authorized: banners unavailable, alerts fall back to a panel (enable in Settings)")
         }
     }
 
@@ -1472,11 +1536,11 @@ final class MainWindow: NSObject, NSWindowDelegate {
         let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 460),
                          styleMask: [.titled, .closable, .miniaturizable],
                          backing: .buffered, defer: false)
-        w.title = "云绝区零排队监控"
+        w.title = t("云绝区零排队监控", "ZZZ Queue Monitor")
         build(w.contentView!)
         window = w
         // 文档截图用示例日志（不读取真实日志，避免把个人排队信息带进开源仓库）
-        logView.string = """
+        logView.string = t("""
         [20:03:41] 🚶 排队中（前方 213 位）｜截图 53ms · OCR 312ms
         [20:04:41] ⚡️ 前方少于 10 位，识别间隔自动加快到 30 秒
         [20:04:41] 🚶 排队中（前方 9 位）｜截图 51ms · OCR 305ms
@@ -1484,9 +1548,18 @@ final class MainWindow: NSObject, NSWindowDelegate {
         [20:06:11] 🔍 首次检测到疑似游戏画面 → 提高识别频率与分辨率（2560px）确认
         [20:06:16] 🎉 排队成功，已进入游戏！提醒已发送（弹窗，登录页特征确认）。
         [20:06:16] 💤 已休眠：游戏运行期间不再截图与 OCR。
-        """
-        applyStatus(status: "排队中（前方 9 位）",
-                    detail: "每 180 秒检查 · 加速 30s · 上次 20:04:41", symbol: "hourglass")
+        """, """
+        [20:03:41] 🚶 Queueing (213 ahead) | capture 53ms · OCR 312ms
+        [20:04:41] ⚡️ Fewer than 10 ahead — polling every 30s
+        [20:04:41] 🚶 Queueing (9 ahead) | capture 51ms · OCR 305ms
+        [20:05:11] ⏰ Almost your turn: 4 ahead (threshold: <5), alert sent
+        [20:06:11] 🔍 Possible game screen detected → confirming at 2560px
+        [20:06:16] 🎉 Queue complete! Alert sent (panel, login-screen match).
+        [20:06:16] 💤 Dormant: no capture or OCR while in game.
+        """)
+        applyStatus(status: t("排队中（前方 9 位）", "Queueing (9 ahead)"),
+                    detail: t("每 180 秒检查 · 加速 30s · 上次 20:04:41",
+                              "every 180s · fast 30s · last 20:04:41"), symbol: "hourglass")
         refreshAuthHint()
         w.contentView?.layoutSubtreeIfNeeded()
         if let v = w.contentView { snapshotPNG(of: v, to: path) }
@@ -1522,7 +1595,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
         statusIcon = NSImageView()
         statusIcon.image = NSImage(systemSymbolName: "questionmark.circle", accessibilityDescription: nil)?
             .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 34, weight: .regular))
-        statusTitle = NSTextField(labelWithString: "启动中…")
+        statusTitle = NSTextField(labelWithString: t("启动中…", "Starting…"))
         statusTitle.font = .systemFont(ofSize: 16, weight: .semibold)
         statusDetail = NSTextField(labelWithString: " ")
         statusDetail.font = .systemFont(ofSize: 11)
@@ -1558,13 +1631,13 @@ final class MainWindow: NSObject, NSWindowDelegate {
         scroll.documentView = logView
         scroll.translatesAutoresizingMaskIntoConstraints = false
 
-        let checkBtn = NSButton(title: "立即检查", target: self, action: #selector(checkNowTapped))
+        let checkBtn = NSButton(title: t("立即检查", "Check now"), target: self, action: #selector(checkNowTapped))
         checkBtn.bezelStyle = .rounded
-        let testBtn = NSButton(title: "测试提醒", target: self, action: #selector(testNotifyTapped))
+        let testBtn = NSButton(title: t("测试提醒", "Test alert"), target: self, action: #selector(testNotifyTapped))
         testBtn.bezelStyle = .rounded
-        let settingsBtn = NSButton(title: "设置…", target: self, action: #selector(settingsTapped))
+        let settingsBtn = NSButton(title: t("设置…", "Settings…"), target: self, action: #selector(settingsTapped))
         settingsBtn.bezelStyle = .rounded
-        let logBtn = NSButton(title: "打开日志文件", target: self, action: #selector(logFileTapped))
+        let logBtn = NSButton(title: t("打开日志文件", "Open log"), target: self, action: #selector(logFileTapped))
         logBtn.bezelStyle = .rounded
         let buttons = NSStackView(views: [checkBtn, testBtn, settingsBtn, logBtn])
         buttons.orientation = .horizontal
@@ -1589,7 +1662,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
     @objc private func checkNowTapped() {
         monitor?.requestCheckNow()
-        log("已请求立即检查")
+        log(t("已请求立即检查", "Check requested"))
     }
 
     @objc private func testNotifyTapped() {
@@ -1621,30 +1694,30 @@ final class StatusUI: NSObject {
     func install() {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.image = NSImage(systemSymbolName: "questionmark.circle",
-                                     accessibilityDescription: "云绝区零排队监控")
+                                     accessibilityDescription: t("云绝区零排队监控", "ZZZ Queue Monitor"))
         let menu = NSMenu()
         menu.autoenablesItems = false
-        statusLine = NSMenuItem(title: "状态：启动中…", action: nil, keyEquivalent: "")
+        statusLine = NSMenuItem(title: t("状态：启动中…", "Status: Starting…"), action: nil, keyEquivalent: "")
         statusLine.isEnabled = false
         detailLine = NSMenuItem(title: " ", action: nil, keyEquivalent: "")
         detailLine.isEnabled = false
         menu.addItem(statusLine)
         menu.addItem(detailLine)
         menu.addItem(.separator())
-        let main = NSMenuItem(title: "主界面", action: #selector(showMainTapped), keyEquivalent: "m")
+        let main = NSMenuItem(title: t("主界面", "Dashboard"), action: #selector(showMainTapped), keyEquivalent: "m")
         main.target = self
         main.isEnabled = true
         menu.addItem(main)
-        let check = NSMenuItem(title: "立即检查", action: #selector(checkNowTapped), keyEquivalent: "r")
+        let check = NSMenuItem(title: t("立即检查", "Check now"), action: #selector(checkNowTapped), keyEquivalent: "r")
         check.target = self
         check.isEnabled = true
-        let test = NSMenuItem(title: "测试提醒", action: #selector(testNotifyTapped), keyEquivalent: "t")
+        let test = NSMenuItem(title: t("测试提醒", "Test alert"), action: #selector(testNotifyTapped), keyEquivalent: "t")
         test.target = self
         test.isEnabled = true
-        let settings = NSMenuItem(title: "设置…", action: #selector(openSettingsTapped), keyEquivalent: ",")
+        let settings = NSMenuItem(title: t("设置…", "Settings…"), action: #selector(openSettingsTapped), keyEquivalent: ",")
         settings.target = self
         settings.isEnabled = true
-        let quit = NSMenuItem(title: "退出", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        let quit = NSMenuItem(title: t("退出", "Quit"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         quit.isEnabled = true
         menu.addItem(check)
         menu.addItem(test)
@@ -1655,7 +1728,7 @@ final class StatusUI: NSObject {
     }
 
     func update(status: String, detail: String, symbol: String) {
-        statusLine.title = "状态：\(status)"
+        statusLine.title = t("状态：", "Status: ") + status
         detailLine.title = detail
         item.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: status)
         lastStatus = (status, detail, symbol)
@@ -1667,8 +1740,10 @@ final class StatusUI: NSObject {
     @objc private func checkNowTapped() { monitor?.requestCheckNow() }
 
     @objc private func testNotifyTapped() {
-        deliverNotification(title: "云绝区零监控 · 测试", message: "这就是当前设置的提醒效果 ✅")
-        log("测试提醒已按当前设置发送（\(Settings.shared.notifyStyle.description)）")
+        deliverNotification(title: t("云绝区零监控 · 测试", "ZZZ Queue Monitor · Test"),
+                            message: t("这就是当前设置的提醒效果 ✅", "This is what alerts look like with your current settings ✅"))
+        log(t("测试提醒已按当前设置发送（\(Settings.shared.notifyStyle.description)）",
+              "Test alert sent with current settings (\(Settings.shared.notifyStyle.description))"))
     }
 
     @objc private func openSettingsTapped() {
@@ -1700,6 +1775,23 @@ private func releaseSingleInstanceLock() {
     flock(instanceLockFD, LOCK_UN)
     close(instanceLockFD)
     instanceLockFD = -1
+}
+
+/// 重启自身：先释放单实例锁，再直接 exec。
+/// 语言切换、权限生效等场景共用；不走 LaunchServices（本项目 LS 有静默失败史）。
+func relaunchApplication() {
+    guard Bundle.main.bundleURL.pathExtension == "app",
+          let exe = Bundle.main.executableURL else { return }
+    releaseSingleInstanceLock()
+    let p = Process()
+    p.executableURL = exe
+    do {
+        try p.run()
+        Thread.sleep(forTimeInterval: 0.5)   // 给新实例抢锁的时间
+    } catch {
+        log(t("❌ 自动重启失败: \(error.localizedDescription)（请手动重新打开应用）",
+              "❌ Relaunch failed: \(error.localizedDescription) (please reopen the app manually)"))
+    }
 }
 
 // MARK: - 图形模式入口（菜单栏应用，无 Dock 图标）
@@ -1734,7 +1826,8 @@ enum GUIApp {
         }
 
         applyPowerSetting()   // 按设置申请电源断言（防 App Nap；可选防系统休眠）
-        log("电源策略：\(Settings.shared.keepAwake ? "监控期间防止空闲休眠" : "允许空闲休眠")")
+        log(t("电源策略：\(Settings.shared.keepAwake ? "监控期间防止空闲休眠" : "允许空闲休眠")",
+                  "Power policy: \(Settings.shared.keepAwake ? "prevent idle sleep while monitoring" : "allow idle sleep")"))
         runningAsGUIApp = true
         if ProcessInfo.processInfo.environment["ZZZ_TEST"] != "1",
            Settings.shared.followGame { GameFollow.installIfNeeded() }   // 幂等：仅在缺失/路径变化时重装
@@ -1764,7 +1857,7 @@ enum GUIApp {
         // 外部触发一条真实测试提醒（用于调试：notifyutil -p <bundle-id>.testNotify）
         DistributedNotificationCenter.default().addObserver(
             forName: Notification.Name("\(appBundleID).testNotify"), object: nil, queue: .main) { _ in
-            log("🧪 收到外部测试提醒请求")
+            log(t("🧪 收到外部测试提醒请求", "🧪 External test-alert request received"))
             deliverNotification(title: "云绝区零监控 · 测试", message: "这就是当前设置的提醒效果 ✅")
         }
         Task.detached { await monitor.run() }
@@ -1825,18 +1918,20 @@ final class Monitor {
     func currentDetailText() -> String {
         let base = Settings.shared.intervalEffective
         let actual = effectiveInterval()
-        let speed = actual < base ? " · 加速 \(actual)s" : ""
+        let speed = actual < base ? t(" · 加速 \(actual)s", " · fast \(actual)s") : ""
         let last = lastCheckAt.map { logFormatter.string(from: $0) } ?? "—"
-        return "每 \(base) 秒检查\(speed) · 上次 \(last)"
+        return t("每 \(base) 秒检查\(speed) · 上次 \(last)", "every \(base)s\(speed) · last \(last)")
     }
 
     func run() async {
         if !permissionOK && !gui {
-            log("❌ 缺少「屏幕录制」权限，无法后台截图。")
-            log("   系统设置 › 隐私与安全性 › 屏幕录制 → 勾选运行本程序的终端/应用，然后重新运行。")
+            log(t("❌ 缺少「屏幕录制」权限，无法后台截图。", "❌ Screen Recording permission is missing; cannot capture in the background."))
+            log(t("   系统设置 › 隐私与安全性 › 屏幕录制 → 勾选运行本程序的终端/应用，然后重新运行。",
+                      "   System Settings › Privacy & Security › Screen Recording → tick the terminal/app, then rerun."))
             exit(2)
         }
-        log("监控启动：每 \(Settings.shared.intervalEffective) 秒后台识别一次「\(opts.windowFilter)」窗口（不会把游戏带到前台）")
+        log(t("监控启动：每 \(Settings.shared.intervalEffective) 秒后台识别一次「\(opts.windowFilter)」窗口（不会把游戏带到前台）",
+                  "Monitoring every \(Settings.shared.intervalEffective)s in the background (never brings the game to the front)"))
         if !gui { AppNotifications.loadStatusSync() }   // CLI 模式也读取真实授权状态，避免误判「横幅不可用」
         prewarmOCR()
         while true {
@@ -1844,7 +1939,7 @@ final class Monitor {
             if dormant {
                 // 休眠：零截图、零 OCR；轻睡等待「立即检查」唤醒
                 if await sleepInterruptible(2) {
-                    log("💤 休眠中被手动唤醒，执行一轮识别…")
+                    log(t("💤 休眠中被手动唤醒，执行一轮识别…", "💤 Woken from dormancy, running one check…"))
                     let exitAfter = await tick()
                     if exitAfter { break }
                 }
@@ -1867,7 +1962,7 @@ final class Monitor {
             ctx.fill(CGRect(x: 0, y: 0, width: 64, height: 24))
             guard let img = ctx.makeImage() else { return }
             _ = try? recognizeText(img)
-            log("🔥 Vision 中文模型预热完成")
+            log(t("🔥 Vision 中文模型预热完成", "🔥 Vision model prewarmed"))
         }
     }
 
@@ -1913,7 +2008,8 @@ final class Monitor {
             return try await SCScreenshotManager.captureImage(contentFilter: cachedSC!.filter, configuration: cfg)
         } catch {
             cachedSC = nil   // 窗口可能已关闭/变化，下轮重建
-            log("截图失败: \(error.localizedDescription)（请检查屏幕录制权限）")
+            log(t("截图失败: \(error.localizedDescription)（请检查屏幕录制权限）",
+                        "Capture failed: \(error.localizedDescription) (check Screen Recording permission)"))
             return nil
         }
     }
@@ -1935,15 +2031,15 @@ final class Monitor {
                     }
                 }
                 nextDelayOverride = 3
-                await ui?.update(status: "等待屏幕录制权限…（授权后自动重启）",
-                                 detail: "系统设置 › 隐私与安全性 › 屏幕录制", symbol: "lock.shield")
+                await ui?.update(status: t("等待屏幕录制权限…（授权后自动重启）", "Waiting for Screen Recording… (restarts after granting)"),
+                                 detail: t("系统设置 › 隐私与安全性 › 屏幕录制", "System Settings › Privacy & Security › Screen Recording"), symbol: "lock.shield")
                 return opts.once
             }
             return opts.once
         }
         if !permissionOK {
             permissionOK = true
-            log("✅ 屏幕录制权限已就绪，自动重启以生效…")
+            log(t("✅ 屏幕录制权限已就绪，自动重启以生效…", "✅ Screen Recording granted, restarting to apply…"))
             if gui {
                 relaunchSelf()
                 exit(0)
@@ -1951,12 +2047,14 @@ final class Monitor {
         }
 
         guard let win = findGameWindow(filter: opts.windowFilter) else {
-            log("未找到匹配「\(opts.windowFilter)」的窗口，稍后重试…（可见窗口：\(windowCandidatesSummary())）")
+            log(t("未找到匹配「\(opts.windowFilter)」的窗口，稍后重试…（可见窗口：\(windowCandidatesSummary())）",
+                        "No window matching \"\(opts.windowFilter)\" yet, will retry… (visible windows: \(windowCandidatesSummary()))"))
             seenQueue = false
             confirming = false
             nextDelayOverride = 10
-            await ui?.update(status: "未找到游戏窗口（每 10 秒重试）",
-                             detail: "打开云·绝区零后自动开始；关键字「\(opts.windowFilter)」", symbol: "xmark.circle")
+            await ui?.update(status: t("未找到游戏窗口（每 10 秒重试）", "Game window not found (retrying every 10s)"),
+                             detail: t("打开云·绝区零后自动开始；关键字「\(opts.windowFilter)」",
+                                       "Starts automatically once the game is open; keyword \"\(opts.windowFilter)\""), symbol: "xmark.circle")
             return opts.once
         }
         let minimized = !win.isOnScreen
@@ -1965,9 +2063,11 @@ final class Monitor {
             // 若只抓到最后画面（静帧），状态会停留在旧值且不会误报，但也无法感知完成——此时仍建议取消最小化
             if !minimizedWarned {
                 minimizedWarned = true
-                log("⚠️ 窗口已最小化：仍会尝试识别后台画面（云游戏串流通常在后台继续渲染；若长时间识别不到请取消最小化）")
-                notifyBanner(title: "云绝区零监控",
-                             message: "游戏窗口已最小化——正在尝试后台识别；若长时间无识别结果请取消最小化")
+                log(t("⚠️ 窗口已最小化：仍会尝试识别后台画面（云游戏串流通常在后台继续渲染；若长时间识别不到请取消最小化）",
+                        "⚠️ Window is minimized: still trying to capture the background surface (cloud streaming usually keeps rendering; un-minimize if nothing is detected)"))
+                notifyBanner(title: t("云绝区零监控", "ZZZ Queue Monitor"),
+                             message: t("游戏窗口已最小化——正在尝试后台识别；若长时间无识别结果请取消最小化",
+                                        "The game window is minimized — still trying to capture in the background; un-minimize if nothing is detected"))
             }
             lastGray = nil
         } else {
@@ -1977,7 +2077,8 @@ final class Monitor {
         let t0 = DispatchTime.now()
         guard let img = await captureWindow(win, highRes: confirming) else {
             nextDelayOverride = 10
-            await ui?.update(status: "截图失败，重试中", detail: "请检查屏幕录制权限", symbol: "exclamationmark.triangle")
+            await ui?.update(status: t("截图失败，重试中", "Capture failed, retrying"),
+                             detail: t("请检查屏幕录制权限", "Check Screen Recording permission"), symbol: "exclamationmark.triangle")
             return opts.once
         }
         let captureMs = msSince(t0)
@@ -1993,7 +2094,8 @@ final class Monitor {
         var queueCount = queueCountRaw
         if !gui, let sim = opts.simulateCount, state == .queueing {
             queueCount = sim
-            log("🧪 调试：伪造排队人数为 \(sim) 位（仅用于验证临近提醒）")
+            log(t("🧪 调试：伪造排队人数为 \(sim) 位（仅用于验证临近提醒）",
+                        "🧪 Debug: faking queue count as \(sim) (near-turn alert test only)"))
         }
 
         switch state {
@@ -2009,10 +2111,11 @@ final class Monitor {
                 if up.fire {
                     nearNotified = true
                     await MainActor.run {
-                        deliverNotification(title: "云·绝区零 快排到了 ⏳",
-                                            message: "前方仅剩 \(c) 位，准备进游戏吧！")
+                        deliverNotification(title: t("云·绝区零 快排到了 ⏳", "ZZZ Cloud · Almost your turn ⏳"),
+                                            message: t("前方仅剩 \(c) 位，准备进游戏吧！", "Only \(c) ahead — get ready!"))
                     }
-                    log("⏰ 临近提醒：前方 \(c) 位（阈值：少于 \(th) 位），已发送")
+                    log(t("⏰ 临近提醒：前方 \(c) 位（阈值：少于 \(th) 位），已发送",
+                        "⏰ Near-turn alert: \(c) ahead (threshold: <\(th)), sent"))
                 }
                 if c >= th + 5 { nearNotified = false; nearLowHits = 0 }   // 人数明显回升 → 允许下次再提醒
             }
@@ -2024,15 +2127,18 @@ final class Monitor {
             let actual = effectiveInterval()
             if actual < Settings.shared.intervalEffective, !fastModeLogged {
                 fastModeLogged = true
-                log("⚡️ 前方少于 \(Settings.shared.fastThreshold) 位，识别间隔自动加快到 \(actual) 秒")
+                log(t("⚡️ 前方少于 \(Settings.shared.fastThreshold) 位，识别间隔自动加快到 \(actual) 秒",
+                          "⚡️ Fewer than \(Settings.shared.fastThreshold) ahead — polling every \(actual)s"))
             } else if actual >= Settings.shared.intervalEffective {
                 fastModeLogged = false
             }
-            log("🚶 排队中\(queueCount.map { "（前方 \($0) 位）" } ?? "")｜画面: \(preview(text))\(timing)")
+            log(t("🚶 排队中", "🚶 Queueing") + (queueCount.map { t("（前方 \($0) 位）", " (\($0) ahead)") } ?? "")
+                + t("｜画面: ", " | screen: ") + "\(preview(text))\(timing)")
 
         case .launcherHome:
             if seenQueue && !notified {
-                log("排队弹窗消失，但当前是启动器主页（可能已退出排队/排队失败），重新待命")
+                log(t("排队弹窗消失，但当前是启动器主页（可能已退出排队/排队失败），重新待命",
+                        "Queue popup is gone but this is the launcher home (queue cancelled or failed); back to standby"))
             }
             seenQueue = false
             confirming = false
@@ -2051,7 +2157,8 @@ final class Monitor {
                     confirmHits = 0
                     gameTextHits = 0
                     confirmDeadline = Date().addingTimeInterval(180)
-                    log("🔍 首次检测到疑似游戏画面 → 提高识别频率与分辨率（2560px）确认")
+                    log(t("🔍 首次检测到疑似游戏画面 → 提高识别频率与分辨率（2560px）确认",
+                        "🔍 Possible game screen detected → confirming at 2560px with a faster interval"))
                 }
                 // 登录页真实锚点（点击进入游戏/点击登录/切换账号…）比「画面在动」更可靠：
                 // 登录页可能是静态的，只靠动画会一直确认不了。
@@ -2060,16 +2167,18 @@ final class Monitor {
                 let animated = isAnimated(img)
                 if animated { confirmHits += 1 }
                 if gameTextHits >= 2 || confirmHits >= 3 {
-                    let extra = lastCount.map { "（最后一次排队：前方 \($0) 位）" } ?? ""
+                    let extra = lastCount.map { t("（最后一次排队：前方 \($0) 位）", " (last seen: \($0) ahead)") } ?? ""
                     let style = Settings.shared.notifyStyle.description
                     await MainActor.run {
-                        deliverNotification(title: "云·绝区零 排队成功 🎮",
-                                            message: "已进入游戏，快去登录吧！\(extra)")
+                        deliverNotification(title: t("云·绝区零 排队成功 🎮", "ZZZ Cloud · Queue complete 🎮"),
+                                            message: t("已进入游戏，快去登录吧！", "You are in — go log in!") + extra)
                     }
                     dormant = true   // 已进游戏：停止一切截图与 OCR，直到手动唤醒或游戏重启
-                    log("🎉 排队成功，已进入游戏！提醒已发送（\(style)，\(strongGame ? "登录页特征" : "画面动画")确认）。")
-                    log("💤 已休眠：游戏运行期间不再截图与 OCR。")
-                    log("   退出游戏 → 看门狗同步关闭本应用；再次排队 → 点「立即检查」唤醒，或重启游戏自动重新监控。")
+                    log(t("🎉 排队成功，已进入游戏！提醒已发送（\(style)，\(strongGame ? "登录页特征" : "画面动画")确认）。",
+                        "🎉 Queue complete, game entered! Alert sent (\(style), confirmed by \(strongGame ? "login-screen text" : "frame animation"))."))
+                    log(t("💤 已休眠：游戏运行期间不再截图与 OCR。", "💤 Dormant: no capture or OCR while in game."))
+                    log(t("   退出游戏 → 看门狗同步关闭本应用；再次排队 → 点「立即检查」唤醒，或重启游戏自动重新监控。",
+                        "   Quit the game → the watchdog stops this app; queue again → click Check now, or relaunch the game to restart monitoring."))
                     notified = true
                     seenQueue = false
                     confirming = false
@@ -2079,27 +2188,28 @@ final class Monitor {
                     nearLowHits = 0
                     fastModeLogged = false
                 } else if Date() > confirmDeadline {
-                    log("确认超时，回到常规监控")
+                    log(t("确认超时，回到常规监控", "Confirmation timed out; back to normal monitoring"))
                     confirming = false
                     confirmHits = 0
                     gameTextHits = 0
                     seenQueue = false
                 } else {
-                    log("❓ 疑似进入游戏，确认中 登录页特征 \(gameTextHits)/2 · 动画 \(confirmHits)/3\(timing)")
+                    log(t("❓ 疑似进入游戏，确认中 登录页特征 \(gameTextHits)/2 · 动画 \(confirmHits)/3\(timing)",
+                        "❓ Possible game screen, confirming: login text \(gameTextHits)/2 · animation \(confirmHits)/3\(timing)"))
                 }
             } else {
                 if notified {
                     dormant = true   // 手动唤醒的那一轮：仍确认在游戏中 → 回到休眠
-                    log("🎮 仍在游戏中 → 保持休眠（不截图/OCR）")
+                    log(t("🎮 仍在游戏中 → 保持休眠（不截图/OCR）", "🎮 Still in game → staying dormant (no capture/OCR)"))
                 } else {
-                    log("🎮 \(state)（持续监控中）\(timing)")
+                    log("🎮 \(state) " + t("（持续监控中）", "(monitoring)") + "\(timing)")
                 }
             }
 
         case .unreadable:
-            log("…… \(state)（启动/加载中？）\(timing)")
+            log("…… \(state) " + t("（启动/加载中？）", "(starting/loading?)") + "\(timing)")
             if confirming && Date() > confirmDeadline {
-                log("确认超时，回到常规监控")
+                log(t("确认超时，回到常规监控", "Confirmation timed out; back to normal monitoring"))
                 confirming = false
                 confirmHits = 0
                 gameTextHits = 0
@@ -2113,22 +2223,22 @@ final class Monitor {
         switch state {
         case .queueing:
             sym = "hourglass"
-            statusText = "排队中" + (queueCount.map { "（前方 \($0) 位）" } ?? "")
+            statusText = t("排队中", "Queueing") + (queueCount.map { t("（前方 \($0) 位）", " (\($0) ahead)") } ?? "")
         case .launcherHome:
             sym = "desktopcomputer"
             statusText = "\(state)"
         case .game:
             sym = "gamecontroller"
-            if confirming { statusText = "疑似进入游戏，确认中 \(confirmHits)/3" }
-            else if notified { statusText = "游戏中（已通知 ✅）" }
+            if confirming { statusText = t("疑似进入游戏，确认中 \(confirmHits)/3", "Confirming game screen \(confirmHits)/3") }
+            else if notified { statusText = t("游戏中（已通知 ✅）", "In game (notified ✅)") }
             else { statusText = "\(state)" }
         case .unreadable:
             sym = "questionmark.circle"
             statusText = "\(state)"
         }
         if dormant {
-            statusText = "游戏中（监控已休眠 💤）"
-            detailText = "已停止截图与 OCR · 点「立即检查」唤醒"
+            statusText = t("游戏中（监控已休眠 💤）", "In game (monitor asleep 💤)")
+            detailText = t("已停止截图与 OCR · 点「立即检查」唤醒", "Capture and OCR paused · click Check now to wake")
         }
         await ui?.update(status: statusText, detail: detailText, symbol: sym)
         lastGray = gray
@@ -2147,19 +2257,7 @@ final class Monitor {
 
     /// 授权后自动重启（TCC 权限对新启动的进程才稳定生效）
     /// 注意：必须先释放单实例锁再拉新实例，否则新实例会以为「已有实例在跑」而自己退出 → 两个都退掉。
-    private func relaunchSelf() {
-        guard Bundle.main.bundleURL.pathExtension == "app",
-              let exe = Bundle.main.executableURL else { return }
-        releaseSingleInstanceLock()
-        let p = Process()
-        p.executableURL = exe          // 直接 exec，不走 LaunchServices（本项目 LS 有静默失败史）
-        do {
-            try p.run()
-            Thread.sleep(forTimeInterval: 0.5)   // 给新实例抢占锁的时间
-        } catch {
-            log("❌ 自动重启失败: \(error.localizedDescription)（请手动重新打开应用）")
-        }
-    }
+    private func relaunchSelf() { relaunchApplication() }
 }
 
 // MARK: - 调试工具（离屏快照 / 通知诊断）
@@ -2525,6 +2623,30 @@ struct Options {
 }
 
 func printHelp() {
+    if L10n.isEN {
+        print("""
+        ZZZ Queue Monitor — background queue detection with desktop alerts
+
+        Run without arguments = menu-bar app: status icon / settings (delivery, sound, interval, follow) / check now / test alert
+        Log: ~/Library/Logs/云绝区零排队监控.log
+
+        Usage: zzz-monitor [options]
+          -i, --interval <sec>   polling interval (default: from settings)
+          -w, --window <keyword> window title/process keyword (default: 绝区零)
+          --once                 run one check and exit
+          --self-test            run the self-test
+          --test-image <path>    OCR + classify a specific image (with --self-test)
+          --capture-image <path> capture through the monitoring path (debug)
+          --test-notify          send a test alert with --self-test
+          --diag-notify [--ask]  show notification authorization (--ask requests it)
+          --ui-test              fire one real alert without touching the running instance
+          --simulate-count N     debug: fake the queue count (CLI + --once)
+          --ui-snapshot <dir>    render the UI off-screen to PNG
+          --watchdog             watchdog mode (internal)
+          -h, --help             help
+        """)
+        return
+    }
     print("""
     云·绝区零 排队监控 —— 后台识别排队状态，进入游戏时系统提醒
 
