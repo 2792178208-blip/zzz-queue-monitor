@@ -149,6 +149,17 @@ func nearAlertUpdate(count: Int, threshold: Int, lowHits: Int,
     return (hits, fire)
 }
 
+/// 排队弹窗消失后的观察期决策（纯函数，可单测）。
+/// 云流在排队结束瞬间常先闪一帧启动器主页，不能立刻丢掉「本队在排队」的状态，
+/// 否则下一帧登录页会被误判为「本来就在游戏中」而漏发提醒。
+func postQueueAction(seenQueue: Bool, notified: Bool, deadline: Date?, now: Date)
+    -> (keepQueue: Bool, needsDeadline: Bool, expired: Bool) {
+    guard seenQueue, !notified else { return (false, false, false) }
+    guard let d = deadline else { return (true, true, false) }
+    if now > d { return (false, false, true) }
+    return (true, false, false)
+}
+
 // MARK: - 日志（stdout + 文件双写；双击启动 .app 时 stdout 不可见，文件是唯一日志）
 
 extension Notification.Name {
@@ -1971,6 +1982,7 @@ final class Monitor {
     private var nearLowHits = 0               // 连续读到「低于阈值」的次数（防 OCR 单帧误读）
     private var gameTextHits = 0              // 确认阶段连续读到「登录页强特征」的次数
     private var noQueueGameHits = 0           // 无排队记录却持续识别到游戏画面（更新/重启后已在游戏中）
+    private var postQueueDeadline: Date?      // 排队弹窗消失后的观察期（防止瞬时启动器页清掉排队状态）
     private var fastModeLogged = false        // 是否已记录「临近加速」
     private(set) var lastCheckAt: Date?       // 最近一轮检查时间（界面展示用）
 
@@ -2210,6 +2222,7 @@ final class Monitor {
             confirming = false
             confirmHits = 0
             noQueueGameHits = 0
+            postQueueDeadline = nil
             dormant = false
             let actual = effectiveInterval()
             if actual < Settings.shared.intervalEffective, !fastModeLogged {
@@ -2223,19 +2236,37 @@ final class Monitor {
                 + t("｜画面: ", " | screen: ") + "\(preview(text))\(timing)")
 
         case .launcherHome:
-            if seenQueue && !notified {
-                log(t("排队弹窗消失，但当前是启动器主页（可能已退出排队/排队失败），重新待命",
-                        "Queue popup is gone but this is the launcher home (queue cancelled or failed); back to standby"))
+            // 排队结束的瞬间，云流常会先闪一帧启动器主页，再切到游戏登录页。
+            // 这里不能立刻清掉 seenQueue，否则下一帧登录页会被当成「本来就在游戏中」而漏报。
+            let act = postQueueAction(seenQueue: seenQueue, notified: notified,
+                                      deadline: postQueueDeadline, now: Date())
+            if act.needsDeadline {
+                postQueueDeadline = Date().addingTimeInterval(600)
+                log(t("排队弹窗消失 → 进入 10 分钟观察期：若进入游戏仍会正常提醒",
+                      "Queue popup is gone → 10-minute grace period: entering the game will still alert"))
+            } else if act.expired {
+                seenQueue = false
+                postQueueDeadline = nil
+                nearNotified = false
+                nearLowHits = 0
+                fastModeLogged = false
+                log(t("10 分钟内未进入游戏 → 重新待命", "Not in game after 10 minutes → back to standby"))
+            } else if act.keepQueue {
+                let left = Int(((postQueueDeadline?.timeIntervalSinceNow ?? 0) / 60).rounded(.up))
+                log(t("启动器主页（等待进入游戏，观察期剩余约 \(left) 分钟）",
+                      "Launcher home (waiting for the game, about \(left) min left in the grace period)"))
+            } else {
+                seenQueue = false
+                postQueueDeadline = nil
+                nearNotified = false        // 重新排队时允许再次提醒
+                nearLowHits = 0
+                fastModeLogged = false
             }
-            seenQueue = false
             confirming = false
             confirmHits = 0
             gameTextHits = 0
             noQueueGameHits = 0
             dormant = false
-            nearNotified = false        // 重新排队时允许再次提醒
-            nearLowHits = 0
-            fastModeLogged = false
             log("🏠 \(state)\(timing)")
 
         case .game:
@@ -2268,6 +2299,7 @@ final class Monitor {
                         "   Quit the game → the watchdog stops this app; queue again → click Check now, or relaunch the game to restart monitoring."))
                     notified = true
                     seenQueue = false
+                    postQueueDeadline = nil
                     confirming = false
                     confirmHits = 0
                     gameTextHits = 0
@@ -2307,6 +2339,11 @@ final class Monitor {
 
         case .unreadable:
             noQueueGameHits = 0
+            if seenQueue, let d = postQueueDeadline, Date() > d {
+                seenQueue = false
+                postQueueDeadline = nil
+                log(t("10 分钟内未进入游戏 → 重新待命", "Not in game after 10 minutes → back to standby"))
+            }
             log("…… \(state) " + t("（启动/加载中？）", "(starting/loading?)") + "\(timing)")
             if confirming && Date() > confirmDeadline {
                 log(t("确认超时，回到常规监控", "Confirmation timed out; back to normal monitoring"))
@@ -2575,6 +2612,22 @@ enum SelfTest {
             let pass = r.hits == c.wantHits && r.fire == c.wantFire
             ok = ok && pass
             print("  \(pass ? "✅" : "❌") 连续确认·\(c.count) 位/已累计 \(c.hits) → 累计 \(r.hits)、触发 \(r.fire)")
+        }
+
+        print("  —— 排队后观察期（防瞬时启动器页漏报）——")
+        let now = Date()
+        let pqCases: [(Bool, Bool, Date?, Bool, Bool, Bool)] = [
+            (true, false, nil, true, true, false),                    // 刚消失 → 建观察期
+            (true, false, now.addingTimeInterval(60), true, false, false), // 期内 → 继续等
+            (true, false, now.addingTimeInterval(-1), false, false, true), // 超时 → 放弃
+            (false, false, nil, false, false, false),                 // 本来就没排队
+            (true, true, nil, false, false, false),                   // 已提醒过
+        ]
+        for c in pqCases {
+            let r = postQueueAction(seenQueue: c.0, notified: c.1, deadline: c.2, now: now)
+            let pass = r.keepQueue == c.3 && r.needsDeadline == c.4 && r.expired == c.5
+            ok = ok && pass
+            print("  \(pass ? "✅" : "❌") 观察期·seened=\(c.0) deadline=\(c.2 == nil ? "nil" : "有") → keep=\(r.keepQueue) set=\(r.needsDeadline) expired=\(r.expired)")
         }
 
         print("  —— 人数少时自动加速（阈值/间隔可设置）——")
