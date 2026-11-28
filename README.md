@@ -1,5 +1,7 @@
 # 云·绝区零 排队监控
 
+**简体中文** | [English](README.en.md)
+
 > 一个 macOS 菜单栏小工具：后台盯着《云·绝区零》的排队窗口，**排队快到时 / 进入游戏时提醒你**，全程不把游戏窗口带到前台。
 >
 > A macOS menu-bar monitor for the *Zenless Zone Zero* cloud queue — local OCR, background capture, no focus stealing.
