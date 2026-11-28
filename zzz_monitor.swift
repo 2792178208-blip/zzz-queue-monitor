@@ -62,6 +62,15 @@ let gameStrongKeywords = ["点击进入游戏", "点击进入", "点击登录", 
 let launcherKeywords = ["开始游戏", "畅玩卡", "典藏计划", "邦邦点", "免费时长", "全端支持", "充值", "立即开通"]
 /// 较弱的游戏画面特征（放在启动器之后判断，避免启动器底部的适龄提示误判）
 let loginKeywords = ["登录", "登入", "适龄提示"]
+/// 进游戏前的网络提示：只匹配具体短语，避免启动器页脚的「网络文化经营许可证」误报
+let networkKeywords = ["网络异常", "网络连接失败", "网络连接超时", "网络错误", "网络不稳定",
+                       "连接失败", "连接已断开", "连接超时", "重新连接",
+                       "登录超时", "排队失败", "排队已失效", "请检查网络", "无法连接"]
+
+/// 命中网络提示时返回命中的短语（纯函数，可单测）
+func networkPrompt(in text: String) -> String? {
+    networkKeywords.first { text.contains($0) }
+}
 
 enum ScreenState: Equatable, CustomStringConvertible {
     case queueing        // 排队中
@@ -1817,7 +1826,8 @@ private var instanceLockFD: Int32 = -1
 private func acquireSingleInstanceLock() -> Bool {
     let dir = NSHomeDirectory() + "/Library/Application Support"
     try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-    let path = dir + "/云绝区零排队监控.instance.lock"
+    let suffix = ProcessInfo.processInfo.environment["ZZZ_INSTANCE_SUFFIX"] ?? ""
+    let path = dir + "/云绝区零排队监控.instance\(suffix).lock"
     let fd = open(path, O_CREAT | O_RDWR, 0o644)
     guard fd >= 0 else { return true }   // 打不开就不阻塞启动
     guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
@@ -1898,8 +1908,10 @@ enum GUIApp {
         ui.install()
         StatusUI.current = ui
         MainWindow.shared.monitor = monitor
-        // 启动必亮主界面（手动点开或跟随游戏启动，都有可见反馈）
-        MainWindow.shared.show()
+        // 启动必亮主界面（手动点开或跟随游戏启动，都有可见反馈）；模拟时可关闭
+        if ProcessInfo.processInfo.environment["ZZZ_NO_UI"] != "1" {
+            MainWindow.shared.show()
+        }
         // 通知权限要在应用已经可见/激活之后再请求，否则系统弹窗可能被吞掉
         AppNotifications.bootstrap()
         // 用户去系统设置改过通知权限 → 回到应用时刷新状态与界面提示
@@ -1983,6 +1995,7 @@ final class Monitor {
     private var gameTextHits = 0              // 确认阶段连续读到「登录页强特征」的次数
     private var noQueueGameHits = 0           // 无排队记录却持续识别到游戏画面（更新/重启后已在游戏中）
     private var postQueueDeadline: Date?      // 排队弹窗消失后的观察期（防止瞬时启动器页清掉排队状态）
+    private var networkNotified = false       // 本次排队是否已提示过网络异常
     private var fastModeLogged = false        // 是否已记录「临近加速」
     private(set) var lastCheckAt: Date?       // 最近一轮检查时间（界面展示用）
 
@@ -2188,6 +2201,16 @@ final class Monitor {
         let text = ocrResult?.text ?? ""
         let state = classify(text)
         let strongGame = state == .game && gameStrongKeywords.contains(where: text.contains)
+        // 排队期间/排队刚结束时出现网络提示 → 立刻弹一次（不影响后续继续监控）
+        if seenQueue, !networkNotified, let hit = networkPrompt(in: text) {
+            networkNotified = true
+            await MainActor.run {
+                deliverNotification(title: t("云·绝区零 网络提示 ⚠️", "ZZZ Cloud · Network alert ⚠️"),
+                                    message: t("画面出现「\(hit)」，请查看游戏窗口。",
+                                               "The game shows \"\(hit)\" — please check the window."))
+            }
+            log(t("⚠️ 网络提示：\(hit)，已发送", "⚠️ Network prompt: \(hit), alert sent"))
+        }
         let queueCountRaw: Int? = state == .queueing ? extractQueueCount(items: ocrResult?.observations ?? []) : nil
         var queueCount = queueCountRaw
         if !gui, let sim = opts.simulateCount, state == .queueing {
@@ -2261,6 +2284,7 @@ final class Monitor {
                 nearNotified = false        // 重新排队时允许再次提醒
                 nearLowHits = 0
                 fastModeLogged = false
+                networkNotified = false
             }
             confirming = false
             confirmHits = 0
@@ -2284,7 +2308,9 @@ final class Monitor {
                 gameTextHits = strongGame ? gameTextHits + 1 : 0
                 let animated = isAnimated(img)
                 if animated { confirmHits += 1 }
-                if gameTextHits >= 2 || confirmHits >= 3 {
+                // 用户要求「队列界面消失就立刻弹」：登录页强特征一次命中即提醒；
+                // 没有文字时仍用 3 帧动效兜底，避免纯加载动画误报。
+                if gameTextHits >= 1 || confirmHits >= 3 {
                     let extra = lastCount.map { t("（最后一次排队：前方 \($0) 位）", " (last seen: \($0) ahead)") } ?? ""
                     let style = Settings.shared.notifyStyle.description
                     await MainActor.run {
@@ -2306,6 +2332,7 @@ final class Monitor {
                     nearNotified = false
                     nearLowHits = 0
                     fastModeLogged = false
+                    networkNotified = false
                 } else if Date() > confirmDeadline {
                     log(t("确认超时，回到常规监控", "Confirmation timed out; back to normal monitoring"))
                     confirming = false
@@ -2313,8 +2340,8 @@ final class Monitor {
                     gameTextHits = 0
                     seenQueue = false
                 } else {
-                    log(t("❓ 疑似进入游戏，确认中 登录页特征 \(gameTextHits)/2 · 动画 \(confirmHits)/3\(timing)",
-                        "❓ Possible game screen, confirming: login text \(gameTextHits)/2 · animation \(confirmHits)/3\(timing)"))
+                    log(t("❓ 疑似进入游戏，确认中 登录页特征 \(gameTextHits) · 动画 \(confirmHits)/3\(timing)",
+                        "❓ Possible game screen, confirming: login text \(gameTextHits) · animation \(confirmHits)/3\(timing)"))
                 }
             } else {
                 if notified {
@@ -2612,6 +2639,21 @@ enum SelfTest {
             let pass = r.hits == c.wantHits && r.fire == c.wantFire
             ok = ok && pass
             print("  \(pass ? "✅" : "❌") 连续确认·\(c.count) 位/已累计 \(c.hits) → 累计 \(r.hits)、触发 \(r.fire)")
+        }
+
+        print("  —— 网络提示识别（避免误伤页脚）——")
+        let netCases: [(String, Bool)] = [
+            ("网络异常，正在重新连接…", true),
+            ("连接已断开，请检查网络", true),
+            ("排队失败：云服务器资源不足", true),
+            ("网络文化经营许可证 沪网文〔2024〕", false),
+            ("点击进入游戏 适龄提示", false),
+        ]
+        for c in netCases {
+            let got = networkPrompt(in: c.0) != nil
+            let pass = got == c.1
+            ok = ok && pass
+            print("  \(pass ? "✅" : "❌") 网络提示·\(c.0.prefix(14)) → \(got ? "命中" : "不命中")")
         }
 
         print("  —— 排队后观察期（防瞬时启动器页漏报）——")
