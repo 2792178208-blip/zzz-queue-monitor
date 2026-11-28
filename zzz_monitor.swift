@@ -143,8 +143,27 @@ let logFormatter: DateFormatter = {
 
 private let logLock = NSLock()
 
+/// 日志脱敏：账号 ID / 超长数字自动打码。
+/// 云游戏启动器画面里带「通行证ID：…」，OCR 预览会把它带进日志；日志又常被粘贴到 Issue，
+/// 所以在写文件/打印前统一处理。
+func maskSensitive(_ s: String) -> String {
+    var out = s
+    let rules = [
+        ("通行证\\s*ID\\s*[：:]?\\s*\\d+", "通行证ID：***"),
+        ("\\b\\d{9,}\\b", "***"),
+    ]
+    for (pattern, template) in rules {
+        if let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
+            out = re.stringByReplacingMatches(in: out,
+                                              range: NSRange(out.startIndex..., in: out),
+                                              withTemplate: template)
+        }
+    }
+    return out
+}
+
 func log(_ msg: String) {
-    let line = "[\(logFormatter.string(from: Date()))] \(msg)"
+    let line = "[\(logFormatter.string(from: Date()))] \(maskSensitive(msg))"
     logLock.lock()
     defer { logLock.unlock() }
     print(line)
@@ -2274,6 +2293,16 @@ enum SelfTest {
             ok = ok && pass
             print("  \(pass ? "✅" : "❌") \(name) → \(got)")
         }
+
+        print("  —— 日志脱敏（账号 ID 不落盘）——")
+        let masked1 = maskSensitive("通行证ID：423233042 全端支持")
+        let pass1 = masked1.contains("***") && !masked1.contains("423233042")
+        ok = ok && pass1
+        print("  \(pass1 ? "✅" : "❌") 通行证 ID → \(masked1)")
+        let masked2 = maskSensitive("纯数字 1234567890123 结尾")
+        let pass2 = !masked2.contains("1234567890123")
+        ok = ok && pass2
+        print("  \(pass2 ? "✅" : "❌") 长数字 → \(masked2)")
 
         print("  —— 几何人数提取（与 OCR 读取顺序无关）——")
         func mk(_ text: String, _ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat) -> OCRItem {
