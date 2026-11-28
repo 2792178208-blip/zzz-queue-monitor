@@ -43,7 +43,7 @@
 
 ### 方式一：下载 DMG
 
-到 [Releases](../../releases) 下载最新 `.dmg`，拖进「应用程序」。
+到 [Releases](https://github.com/2792178208-blip/zzz-queue-monitor/releases) 下载 `ZZZQueueMonitor-*.dmg`，拖进「应用程序」。
 
 > 应用使用本地自签名（未公证）。首次打开若被 Gatekeeper 拦截，请右键 → 打开，或到
 > 系统设置 › 隐私与安全性 里点「仍要打开」。
@@ -52,7 +52,7 @@
 
 ```zsh
 xcode-select --install        # 如未安装命令行工具
-git clone <this-repo>
+git clone https://github.com/2792178208-blip/zzz-queue-monitor.git
 cd zzz-queue-monitor
 ./make_app.sh                 # 产出 dist/云绝区零排队监控.app 和 .dmg
 open "dist/云绝区零排队监控.app"
