@@ -1,0 +1,2569 @@
+// zzz_monitor.swift · 云·绝区零 排队监控
+//
+// 双模式：
+//   · 图形模式（双击 .app / 直接运行）：菜单栏常驻图标，显示实时状态，支持立即检查/测试通知/退出
+//   · 命令行模式：--once 单次检查、--self-test 自检（无界面）
+//
+// 核心逻辑：后台对「云·绝区零」窗口定时截图（不激活、不抢占前台）→ 系统 Vision 中文 OCR
+// 识别界面状态 → 排队成功、进入游戏时发送 macOS 系统通知。
+//
+// 仅依赖系统框架：ScreenCaptureKit / Vision / CoreGraphics / AppKit（macOS 14+），无第三方依赖。
+// 截图只留在内存里解析文字，不落盘、不上传；日志写 ~/Library/Logs/云绝区零排队监控.log
+//
+// 编译：swiftc -O -swift-version 5 -parse-as-library zzz_monitor.swift -o zzz-monitor
+// 自检：./zzz-monitor --self-test [--test-image tests/queue_screen.png]
+
+import AppKit
+import CoreGraphics
+import Darwin
+import Foundation
+import ImageIO
+import os
+import ScreenCaptureKit
+import UserNotifications
+import Vision
+
+// MARK: - 关键词与状态
+
+/// 运行时应用标识：从 Info.plist 读取，源码中不再硬编码作者命名空间。
+/// 安装包的 bundle id 由 Info.plist / BUNDLE_ID 决定（本机沿用原有标识以保留权限），
+/// 因此 LaunchAgent 标签、偏好域、通知名与升级前完全一致。
+let appBundleID: String = Bundle.main.bundleIdentifier ?? "io.github.zzzqueue.monitor"
+
+/// 排队弹窗特征（弹窗内的大字标题/行项）
+let queueKeywords = ["排队中", "前方排队人数", "预计等待", "退出排队", "排队"]
+/// **强游戏信号**：只出现在真正的游戏画面（登录页/游戏内），优先级高于启动器关键词。
+/// 依据《绝区零》登录页的真实稳定锚点：中下「点击进入游戏」按钮、登录弹窗「点击登录/切换账号」、
+/// 右上「适龄提示 16+」、底部版本号；「点击屏幕」兼容主机/移动端文案。
+let gameStrongKeywords = ["点击进入游戏", "点击进入", "点击登录", "切换账号", "健康游戏忠告",
+                          "米哈游通行证", "扫码登录", "点击屏幕"]
+/// 启动器主页特征（排队弹窗背后的页面）
+let launcherKeywords = ["开始游戏", "畅玩卡", "典藏计划", "邦邦点", "免费时长", "全端支持", "充值", "立即开通"]
+/// 较弱的游戏画面特征（放在启动器之后判断，避免启动器底部的适龄提示误判）
+let loginKeywords = ["登录", "登入", "适龄提示"]
+
+enum ScreenState: Equatable, CustomStringConvertible {
+    case queueing        // 排队中
+    case launcherHome    // 启动器主页
+    case game            // 云游戏画面
+    case unreadable      // 没有可读文字（加载中/截图异常）
+
+    var description: String {
+        switch self {
+        case .queueing:     return "排队中"
+        case .launcherHome: return "启动器主页"
+        case .game:         return "游戏画面"
+        case .unreadable:   return "无可读文字"
+        }
+    }
+}
+
+/// 单条 OCR 结果及其归一化包围盒（原点左下，Vision 原生坐标系）
+struct OCRItem {
+    let text: String
+    let box: CGRect
+}
+
+func cjkCount(_ s: String) -> Int {
+    s.unicodeScalars.filter { (0x4E00...0x9FFF).contains($0.value) }.count
+}
+
+func classify(_ text: String) -> ScreenState {
+    if queueKeywords.contains(where: text.contains) { return .queueing }
+    // 强游戏信号优先：进入游戏后即使还能读到启动器残留文字，也应判为游戏
+    if gameStrongKeywords.contains(where: text.contains) { return .game }
+    if launcherKeywords.contains(where: text.contains) { return .launcherHome }
+    if loginKeywords.contains(where: text.contains) || cjkCount(text) >= 3 { return .game }
+    return .unreadable
+}
+
+/// 几何提取「前方排队人数」数值（纯函数，可单元测试）：
+/// 数值与「排队人数」标签同一行（y 区间重叠）、位于标签起始右侧、含 ASCII 数字；
+/// 与 OCR 的读取顺序完全无关。找不到或不确定时返回 nil（宁可少显示，不显示错值）。
+func extractQueueCount(items: [OCRItem]) -> Int? {
+    func digits(_ s: String) -> Int? {
+        let d = String(s.filter { $0.isASCII && $0.isNumber })
+        return d.isEmpty ? nil : Int(d)
+    }
+    guard let label = items.first(where: { $0.text.contains("排队人数") }) else { return nil }
+    // OCR 把标签和数值连读成一条时，直接从标签文本取数（①/ⓘ 非 ASCII 自动排除）
+    if let v = digits(label.text) { return v }
+    let b = label.box
+    var best: (x: CGFloat, v: Int)?
+    for it in items where it.text != label.text {
+        guard let v = digits(it.text) else { continue }
+        let o = it.box
+        let overlap = min(o.maxY, b.maxY) - max(o.minY, b.minY)
+        let rowH = max(b.height, o.height, 0.0001)
+        guard overlap > rowH * 0.35 else { continue }          // 必须与标签同一行
+        guard o.minX >= b.minX else { continue }               // 必须在标签起始右侧
+        if best == nil || o.minX < best!.x { best = (o.minX, v) }
+    }
+    return best?.v
+}
+
+/// 是否该发「临近提醒」（纯函数，可单元测试）
+/// 语义与界面文案一致：前方人数「少于」阈值才提醒；同一次排队只提醒一次。
+func shouldNearAlert(count: Int, threshold: Int, alreadyNotified: Bool, enabled: Bool) -> Bool {
+    enabled && !alreadyNotified && count < max(1, threshold)
+}
+
+/// 人数少时自动加快识别（纯函数）：少于阈值时把间隔压到用户设定的加速值；
+/// 永远不会比用户设置的基础间隔更慢（min），也不会快于 5 秒。
+func acceleratedInterval(base: Int, fastThreshold: Int, fastInterval: Int,
+                         enabled: Bool, count: Int?) -> Int {
+    guard enabled, let c = count else { return base }
+    guard c < max(1, fastThreshold) else { return base }
+    return min(base, max(5, fastInterval))
+}
+
+/// 临近提醒状态机（纯函数）：需要连续 2 次读到低于阈值才触发，
+/// 避免 OCR 把 2 位数误读成 1 位造成假警报。返回（更新后的连续低值次数, 是否触发）。
+func nearAlertUpdate(count: Int, threshold: Int, lowHits: Int,
+                     alreadyNotified: Bool, enabled: Bool) -> (hits: Int, fire: Bool) {
+    let th = max(1, threshold)
+    let hits = count < th ? lowHits + 1 : 0
+    let fire = hits >= 2 && shouldNearAlert(count: count, threshold: th,
+                                            alreadyNotified: alreadyNotified, enabled: enabled)
+    return (hits, fire)
+}
+
+// MARK: - 日志（stdout + 文件双写；双击启动 .app 时 stdout 不可见，文件是唯一日志）
+
+extension Notification.Name {
+    static let monitorLogLine = Notification.Name("monitorLogLine")
+    static let notifyAuthChanged = Notification.Name("notifyAuthChanged")
+}
+
+let logFormatter: DateFormatter = {
+    let f = DateFormatter()
+    f.dateFormat = "HH:mm:ss"
+    return f
+}()
+
+private let logLock = NSLock()
+
+func log(_ msg: String) {
+    let line = "[\(logFormatter.string(from: Date()))] \(msg)"
+    logLock.lock()
+    defer { logLock.unlock() }
+    print(line)
+    fflush(stdout)
+    NotificationCenter.default.post(name: .monitorLogLine, object: nil, userInfo: ["line": line])
+    guard let lib = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first else { return }
+    let dir = lib.appendingPathComponent("Logs", isDirectory: true)
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let file = dir.appendingPathComponent("云绝区零排队监控.log")
+    // 日志轮转：超过 4MB 保留一份 .1，避免长期运行无限增长
+    if let size = (try? FileManager.default.attributesOfItem(atPath: file.path))?[.size] as? Int,
+       size > 4_000_000 {
+        let backup = dir.appendingPathComponent("云绝区零排队监控.log.1")
+        try? FileManager.default.removeItem(at: backup)
+        try? FileManager.default.moveItem(at: file, to: backup)
+    }
+    if !FileManager.default.fileExists(atPath: file.path) {
+        FileManager.default.createFile(atPath: file.path, contents: nil)
+    }
+    if let h = try? FileHandle(forWritingTo: file) {
+        defer { try? h.close() }
+        _ = h.seekToEndOfFile()
+        h.write((line + "\n").data(using: .utf8) ?? Data())
+    }
+}
+
+// MARK: - 窗口定位（只读窗口列表，不改变任何窗口层级）
+
+struct GameWindow {
+    let id: CGWindowID
+    let title: String
+    let owner: String
+    let bounds: CGRect
+    let isOnScreen: Bool
+}
+
+func layer0Windows() -> [[String: Any]] {
+    let raw = CGWindowListCopyWindowInfo([.excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    return raw.filter { ($0[kCGWindowLayer as String] as? Int) == 0 }
+}
+
+func findGameWindow(filter: String) -> GameWindow? {
+    let myPID = Int(getpid())
+    var hits: [GameWindow] = []
+    for w in layer0Windows() {
+        // 排除本进程自己的窗口（主界面/设置窗口标题都含「绝区零」，会误抓自己导致永远识别不到游戏）
+        if (w[kCGWindowOwnerPID as String] as? Int) == myPID { continue }
+        let owner = w[kCGWindowOwnerName as String] as? String ?? ""
+        let title = w[kCGWindowName as String] as? String ?? ""
+        if owner.contains("排队监控") || title.contains("排队监控") { continue }   // 双保险
+        guard title.contains(filter) || owner.contains(filter) else { continue }
+        let num = (w[kCGWindowNumber as String] as? Int) ?? 0
+        let d = w[kCGWindowBounds as String] as? [String: Any] ?? [:]
+        func v(_ k: String) -> CGFloat { CGFloat((d[k] as? NSNumber)?.doubleValue ?? 0) }
+        let bounds = CGRect(x: v("X"), y: v("Y"), width: v("Width"), height: v("Height"))
+        let onScreen = (w[kCGWindowIsOnscreen as String] as? Bool) ?? false
+        hits.append(GameWindow(id: CGWindowID(truncatingIfNeeded: num),
+                               title: title, owner: owner, bounds: bounds, isOnScreen: onScreen))
+    }
+    // 多个命中时优先：在屏 > 标题带「云」
+    func rank(_ w: GameWindow) -> Int {
+        (w.isOnScreen ? 2 : 0) + (w.title.contains("云") ? 1 : 0)
+    }
+    return hits.max { rank($0) < rank($1) }
+}
+
+func windowCandidatesSummary() -> String {
+    guard !layer0Windows().isEmpty else { return "（无）" }
+    return layer0Windows().prefix(15).map { w in
+        let owner = w[kCGWindowOwnerName as String] as? String ?? "?"
+        let title = w[kCGWindowName as String] as? String ?? ""   // 无屏幕录制权限时标题可能为空
+        return "\(owner)/「\(title)」"
+    }.joined(separator: "、")
+}
+
+// MARK: - 后台截图（不抢焦点）
+
+enum CaptureError: Error { case windowNotFound }
+
+func msSince(_ t: DispatchTime) -> Int {
+    Int(Double(DispatchTime.now().uptimeNanoseconds - t.uptimeNanoseconds) / 1e6)
+}
+
+// MARK: - OCR（系统 Vision，支持中文；返回全文 + 带包围盒的逐条结果）
+
+func recognizeText(_ image: CGImage) throws -> (text: String, observations: [OCRItem]) {
+    let request = VNRecognizeTextRequest()
+    request.recognitionLevel = .accurate
+    request.recognitionLanguages = ["zh-Hans", "en-US"]
+    request.usesLanguageCorrection = false
+    try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
+    let items: [OCRItem] = (request.results ?? []).compactMap { obs in
+        guard let top = obs.topCandidates(1).first else { return nil }
+        let bb = obs.boundingBox   // 归一化，原点左下
+        return OCRItem(text: top.string,
+                       box: CGRect(x: bb.minX, y: bb.minY, width: bb.width, height: bb.height))
+    }
+    return (items.map(\.text).joined(separator: "\n"), items)
+}
+
+// MARK: - 画面动/静检测（辅助确认：云游戏是持续变化的视频流，启动器主页基本静止）
+
+func grayBytes(_ image: CGImage, w: Int = 48, h: Int = 30) -> [UInt8]? {
+    var buf = [UInt8](repeating: 0, count: w * h)
+    let drawn = buf.withUnsafeMutableBytes { raw -> Bool in
+        guard let ctx = CGContext(data: raw.baseAddress, width: w, height: h,
+                                  bitsPerComponent: 8, bytesPerRow: w,
+                                  space: CGColorSpaceCreateDeviceGray(),
+                                  bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return false }
+        ctx.interpolationQuality = .low
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return true
+    }
+    return drawn ? buf : nil
+}
+
+func meanAbsDiff(_ a: [UInt8], _ b: [UInt8], w: Int = 48, h: Int = 30) -> Double {
+    guard a.count == b.count, a.count == w * h else { return 0 }
+    var sum = 0
+    for i in 0..<a.count { sum += abs(Int(a[i]) - Int(b[i])) }
+    return Double(sum) / Double(a.count)
+}
+
+// MARK: - 系统通知
+
+@discardableResult
+func sendNotification(title: String, message: String, sound: Bool = true) -> Bool {
+    func q(_ s: String) -> String {
+        "\"" + s.replacingOccurrences(of: "\\", with: "\\\\")
+               .replacingOccurrences(of: "\"", with: "\\\"") + "\""
+    }
+    var script = "display notification \(q(message)) with title \(q(title))"
+    if sound { script += " sound name \"Glass\"" }
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+    p.arguments = ["-e", script]
+    do { try p.run() } catch { return false }
+    p.waitUntilExit()
+    return p.terminationStatus == 0
+}
+
+// MARK: - 系统通知（UNUserNotificationCenter：归属本应用，可在系统设置中自定义提醒样式）
+
+/// GUI 模式标记：横幅通知走系统 UN 通道；命令行模式走 osascript
+var runningAsGUIApp = false
+
+enum AppNotifications {
+    /// 授权状态缓存（后台回调写入，主线程读取；用锁保护）
+    private static let stateLock = NSLock()
+    private static var _status: UNAuthorizationStatus = .notDetermined
+    private static var _lastError: String?
+    private static var _didLogResult = false
+
+    static var status: UNAuthorizationStatus {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return _status
+    }
+    /// 「可用」= 已授权或临时授权；其余（未决定/被拒）一律视为横幅不可用
+    static var authorized: Bool { status == .authorized || status == .provisional }
+    static var lastError: String? {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return _lastError
+    }
+
+    static func describe(_ s: UNAuthorizationStatus) -> String {
+        switch s {
+        case .authorized:    return "已允许"
+        case .denied:        return "已拒绝"
+        case .notDetermined: return "尚未询问"
+        case .provisional:   return "临时授权"
+        case .ephemeral:     return "临时会话授权"
+        @unknown default:    return "未知状态(\(s.rawValue))"
+        }
+    }
+
+    private static func store(_ s: UNAuthorizationStatus, error: String? = nil) {
+        stateLock.lock()
+        _status = s
+        if let error { _lastError = error }
+        stateLock.unlock()
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: .notifyAuthChanged, object: nil)
+        }
+    }
+
+    /// 首次启动请求通知权限（系统弹一次「允许通知」）
+    static func bootstrap() {
+        let center = UNUserNotificationCenter.current()
+        center.delegate = NotificationDelegate.shared   // 关键：应用在前台时也展示横幅
+        center.getNotificationSettings { s in store(s.authorizationStatus) }
+        center.requestAuthorization(options: [.alert, .sound]) { granted, error in
+            if let error {
+                log("🔔 通知授权请求失败: \(error.localizedDescription)")
+            }
+            center.getNotificationSettings { s in
+                store(s.authorizationStatus, error: error?.localizedDescription)
+                log(granted ? "🔔 通知权限：已授权（横幅可用）"
+                            : "🔔 通知权限：未授权（横幅不可用，提醒会自动改用弹窗）")
+                if !granted {
+                    log("   如需横幅：系统设置 › 通知 ›「云绝区零排队监控」→ 允许通知（应用内设置窗口有直达按钮）")
+                }
+            }
+        }
+    }
+
+    /// 重新读取授权状态（用户去系统设置改过之后刷新）
+    static func refresh() {
+        UNUserNotificationCenter.current().getNotificationSettings { s in
+            store(s.authorizationStatus)
+        }
+    }
+
+    /// 同步读取授权状态（命令行诊断用）
+    static func loadStatusSync(timeout: TimeInterval = 2) {
+        let sem = DispatchSemaphore(value: 0)
+        var st: UNAuthorizationStatus = .notDetermined
+        UNUserNotificationCenter.current().getNotificationSettings { s in
+            st = s.authorizationStatus
+            sem.signal()
+        }
+        _ = sem.wait(timeout: .now() + timeout)
+        store(st)
+    }
+
+    /// 再次请求权限：已拒绝时系统不会再弹窗，这里直接引导去系统设置
+    @MainActor
+    static func requestAgain() {
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { granted, error in
+            if let error { log("🔔 重新请求通知权限失败: \(error.localizedDescription)") }
+            UNUserNotificationCenter.current().getNotificationSettings { s in
+                store(s.authorizationStatus, error: error?.localizedDescription)
+                if granted {
+                    log("🔔 通知权限：已授权（横幅可用）")
+                } else {
+                    log("🔔 仍无通知权限（\(describe(s.authorizationStatus))）→ 打开系统设置")
+                    DispatchQueue.main.async { openSystemSettings() }
+                }
+            }
+        }
+    }
+
+    @MainActor
+    static func openSystemSettings() {
+        let urls = [
+            "x-apple.systempreferences:com.apple.Notifications-Settings.extension",
+            "x-apple.systempreferences:com.apple.preference.notifications",
+        ]
+        for s in urls {
+            if let u = URL(string: s), NSWorkspace.shared.open(u) { return }
+        }
+    }
+
+    static func post(title: String, message: String, sound: Bool) {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = message
+        if sound { content.sound = UNNotificationSound.default }
+        let req = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(req) { error in
+            if let error { log("⚠️ 系统通知投递失败: \(error.localizedDescription)（弹窗提醒不受影响）") }
+        }
+    }
+}
+
+/// 前台也展示横幅/播放声音/进通知中心（没有它，应用是前台时横幅会被系统吞掉）
+final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
+    static let shared = NotificationDelegate()
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                willPresent notification: UNNotification,
+                                withCompletionHandler completionHandler:
+                                    @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler([.banner, .sound, .list])
+    }
+}
+
+/// 横幅通知：GUI 模式走系统 UN 通道（归属「云绝区零排队监控」），命令行模式走 osascript
+func notifyBanner(title: String, message: String, sound: Bool = true) {
+    if runningAsGUIApp {
+        AppNotifications.post(title: title, message: message, sound: sound)
+    } else {
+        _ = sendNotification(title: title, message: message, sound: sound)
+    }
+}
+
+// MARK: - 设置（UserDefaults 持久化，GUI 与命令行共享）
+
+enum NotifyStyle: String {
+    case banner   // 系统通知横幅（自动消失）
+    case alert    // 浮动弹窗（手动关闭）
+    case both     // 两者同时
+
+    var description: String {
+        switch self {
+        case .banner: return "横幅"
+        case .alert:  return "弹窗"
+        case .both:   return "横幅+弹窗"
+        }
+    }
+}
+
+final class Settings {
+    static let shared = Settings()
+    /// 偏好域：应用自身域（即 bundle id）。用 UserDefaults.standard 即可；
+    /// 若用 UserDefaults(suiteName: 自身 bundle id)，新版 macOS 会告警且可能不生效。
+    private let d: UserDefaults = {
+        if Bundle.main.bundleIdentifier != nil { return .standard }
+        return UserDefaults(suiteName: "io.github.zzzqueue.monitor") ?? .standard
+    }()
+    /// 会话级覆盖（--interval 命令行参数），不落盘
+    var sessionInterval: Int? = nil
+
+    var notifyStyle: NotifyStyle {
+        get { NotifyStyle(rawValue: d.string(forKey: "notify.style") ?? "") ?? .banner }
+        set { d.set(newValue.rawValue, forKey: "notify.style") }
+    }
+    var soundOn: Bool {
+        get { d.object(forKey: "notify.sound") as? Bool ?? true }
+        set { d.set(newValue, forKey: "notify.sound") }
+    }
+    var storedInterval: Int {
+        get { d.object(forKey: "monitor.interval") as? Int ?? 60 }
+        set { d.set(newValue, forKey: "monitor.interval") }
+    }
+    var followGame: Bool {
+        get { d.object(forKey: "follow.game") as? Bool ?? true }
+        set { d.set(newValue, forKey: "follow.game") }
+    }
+    /// 临近提醒：快到号时额外提醒一次
+    var nearAlertEnabled: Bool {
+        get { d.object(forKey: "near.enabled") as? Bool ?? true }
+        set { d.set(newValue, forKey: "near.enabled") }
+    }
+    /// 阈值：前方人数「少于」该值时提醒（默认 5 → 4/3/2/1/0 位时触发）
+    var nearAlertCount: Int {
+        get { max(1, min(99, d.object(forKey: "near.count") as? Int ?? 5)) }
+        set { d.set(max(1, min(99, newValue)), forKey: "near.count") }
+    }
+    /// 监控期间是否阻止系统空闲休眠（默认开：整夜排队也能识别；关掉更省电但可能中断）
+    var keepAwake: Bool {
+        get { d.object(forKey: "power.keepawake") as? Bool ?? true }
+        set { d.set(newValue, forKey: "power.keepawake") }
+    }
+    /// 人数少时自动加快识别
+    var fastEnabled: Bool {
+        get { d.object(forKey: "fast.enabled") as? Bool ?? true }
+        set { d.set(newValue, forKey: "fast.enabled") }
+    }
+    /// 触发加速的人数阈值（少于该值 → 加速）
+    var fastThreshold: Int {
+        get { max(1, min(99, d.object(forKey: "fast.threshold") as? Int ?? 10)) }
+        set { d.set(max(1, min(99, newValue)), forKey: "fast.threshold") }
+    }
+    /// 加速后的识别间隔（秒，默认 30）
+    var fastInterval: Int {
+        get { max(5, min(120, d.object(forKey: "fast.interval") as? Int ?? 30)) }
+        set { d.set(max(5, min(120, newValue)), forKey: "fast.interval") }
+    }
+    var intervalEffective: Int {
+        if let s = sessionInterval { return max(5, min(600, s)) }
+        return max(15, min(300, storedInterval))
+    }
+}
+
+/// 播放系统 Glass 音效（NSSound(named:) 找不到时按文件路径兜底）
+func playGlassSound() {
+    if let s = NSSound(named: "Glass") { s.play(); return }
+    NSSound(contentsOfFile: "/System/Library/Sounds/Glass.aiff", byReference: true)?.play()
+}
+
+/// 按当前设置真正发出一条提醒（横幅/弹窗/两者）
+/// 防漏报策略：系统横幅不可用时，纯横幅模式用自绘横幅兜底、两者模式用弹窗兜底——绝不静默失败。
+@MainActor
+func deliverNotification(title: String, message: String) {
+    let style = Settings.shared.notifyStyle
+    let sound = Settings.shared.soundOn
+    let bannerOK = AppNotifications.authorized
+
+    switch style {
+    case .banner:
+        if bannerOK {
+            notifyBanner(title: title, message: message, sound: sound)
+        } else {
+            BannerAlert.shared.show(title: title, message: message)
+            log("⚠️ 系统横幅未授权 → 已改用自绘横幅提醒（系统设置 › 通知 可开启系统横幅）")
+            if sound { playGlassSound() }
+        }
+    case .alert:
+        SuccessAlert.shared.show(title: title, message: message, sound: sound)
+    case .both:
+        if bannerOK {
+            notifyBanner(title: title, message: message, sound: sound)
+            SuccessAlert.shared.show(title: title, message: message, sound: false)  // 横幅已发声
+        } else {
+            log("⚠️ 系统横幅未授权 → 本次由弹窗兜底（系统设置 › 通知 可开启系统横幅）")
+            SuccessAlert.shared.show(title: title, message: message, sound: sound)
+        }
+    }
+}
+
+// MARK: - 自绘横幅（系统通知被拒时的兜底，保证「横幅」这个选项永远有可见效果）
+
+@MainActor
+final class BannerAlert: NSObject {
+    static let shared = BannerAlert()
+    private var panel: NSPanel?
+    private var titleLabel: NSTextField?
+    private var messageLabel: NSTextField?
+    private var dismissWork: DispatchWorkItem?
+
+    private func makePanel() -> NSPanel {
+        let size = NSSize(width: 360, height: 88)
+        let p = NSPanel(contentRect: NSRect(origin: .zero, size: size),
+                        styleMask: [.borderless, .nonactivatingPanel],
+                        backing: .buffered, defer: false)
+        p.level = .floating
+        p.isFloatingPanel = true
+        p.hidesOnDeactivate = false
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        p.isReleasedWhenClosed = false
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = true
+
+        let card = NSVisualEffectView(frame: NSRect(origin: .zero, size: size))
+        card.material = .hudWindow
+        card.blendingMode = .behindWindow
+        card.state = .active
+        card.wantsLayer = true
+        card.layer?.cornerRadius = 14
+        card.layer?.masksToBounds = true
+
+        let icon = NSTextField(labelWithString: "🎮")
+        icon.font = .systemFont(ofSize: 26)
+        icon.frame = NSRect(x: 14, y: 40, width: 40, height: 34)
+
+        let title = NSTextField(labelWithString: "云·绝区零 排队成功 🎮")
+        title.font = .systemFont(ofSize: 13, weight: .semibold)
+        title.textColor = .labelColor
+        title.frame = NSRect(x: 60, y: 50, width: 268, height: 20)
+
+        let msg = NSTextField(labelWithString: "")
+        msg.font = .systemFont(ofSize: 11)
+        msg.textColor = .secondaryLabelColor
+        msg.lineBreakMode = .byTruncatingTail
+        msg.frame = NSRect(x: 60, y: 28, width: 268, height: 18)
+
+        let close = NSButton(title: "✕", target: self, action: #selector(dismissNow))
+        close.isBordered = false
+        close.font = .systemFont(ofSize: 11)
+        close.contentTintColor = .secondaryLabelColor
+        close.frame = NSRect(x: 330, y: 62, width: 20, height: 18)
+
+        card.addSubview(icon)
+        card.addSubview(title)
+        card.addSubview(msg)
+        card.addSubview(close)
+        p.contentView = card
+        titleLabel = title
+        messageLabel = msg
+        return p
+    }
+
+    private func position(_ p: NSPanel) {
+        let mouse = NSEvent.mouseLocation
+        let screen = NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main
+        guard let vf = screen?.visibleFrame else { return }
+        p.setFrameOrigin(NSPoint(x: vf.maxX - p.frame.width - 18, y: vf.maxY - p.frame.height - 18))
+    }
+
+    func show(title: String, message: String, duration: TimeInterval = 6) {
+        let p: NSPanel
+        if let existing = panel { p = existing } else { p = makePanel(); panel = p }
+        titleLabel?.stringValue = title
+        messageLabel?.stringValue = message
+        position(p)
+        p.orderFrontRegardless()   // 不激活应用、不抢焦点
+        dismissWork?.cancel()
+        let work = DispatchWorkItem { [weak p] in p?.orderOut(nil) }
+        dismissWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
+    }
+
+    @objc private func dismissNow() { panel?.orderOut(nil) }
+
+    func renderSnapshot(to path: String) {
+        let p = makePanel()
+        titleLabel?.stringValue = "云·绝区零 排队成功 🎮"
+        messageLabel?.stringValue = "已进入游戏，快去登录吧！（前方 279 位）"
+        p.contentView?.layoutSubtreeIfNeeded()
+        if let v = p.contentView { snapshotPNG(of: v, to: path) }
+    }
+}
+
+// MARK: - 浮动弹窗提醒（置顶、跨桌面、不自动消失）
+
+/// 非激活面板：可以接受键盘 Esc 关闭，但不会把本应用激活、不会抢游戏焦点
+final class AlertPanel: NSPanel {
+    var onCancel: (() -> Void)?
+    override var canBecomeKey: Bool { true }
+    override func cancelOperation(_ sender: Any?) { onCancel?() }
+}
+
+@MainActor
+final class SuccessAlert: NSObject {
+    static let shared = SuccessAlert()
+    private var panel: AlertPanel?
+    private var iconLabel: NSTextField?
+    private var messageLabel: NSTextField?
+    private var titleText = ""
+
+    private func makePanel() -> AlertPanel {
+        let p = AlertPanel(contentRect: NSRect(x: 0, y: 0, width: 380, height: 130),
+                           styleMask: [.titled, .nonactivatingPanel],
+                           backing: .buffered, defer: false)
+        p.level = .floating
+        p.isFloatingPanel = true
+        p.becomesKeyOnlyIfNeeded = true
+        p.hidesOnDeactivate = false
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]   // 全屏游戏里也能看到
+        p.isReleasedWhenClosed = false
+        p.isMovableByWindowBackground = true
+        p.onCancel = { [weak p] in p?.orderOut(nil) }
+
+        let content = NSView(frame: NSRect(x: 0, y: 0, width: 380, height: 102))
+        let icon = NSTextField(labelWithString: "🎮")
+        icon.font = NSFont.systemFont(ofSize: 30)
+        icon.frame = NSRect(x: 16, y: 48, width: 46, height: 44)
+        let msg = NSTextField(wrappingLabelWithString: "")
+        msg.font = NSFont.systemFont(ofSize: 12)
+        msg.frame = NSRect(x: 66, y: 36, width: 298, height: 58)
+        let btn = NSButton(title: "知道了", target: self, action: #selector(dismiss))
+        btn.bezelStyle = .rounded
+        btn.frame = NSRect(x: 282, y: 6, width: 86, height: 26)
+        btn.keyEquivalent = "\r"
+        content.addSubview(icon)
+        content.addSubview(msg)
+        content.addSubview(btn)
+        p.contentView = content
+        iconLabel = icon
+        messageLabel = msg
+        return p
+    }
+
+    private func playSound() { playGlassSound() }
+
+    /// 弹窗落在鼠标所在屏幕（通常就是游戏屏）的上方居中，避免多显示器时看不到
+    private func position(_ p: NSPanel) {
+        let mouse = NSEvent.mouseLocation
+        let screen = NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main
+        guard let vf = screen?.visibleFrame else { p.center(); return }
+        let size = p.frame.size
+        let origin = NSPoint(x: vf.midX - size.width / 2,
+                             y: vf.maxY - size.height - 60)
+        p.setFrameOrigin(origin)
+    }
+
+    func show(title: String, message: String, sound: Bool) {
+        if sound { playSound() }
+        let p: AlertPanel
+        if let existing = panel {
+            p = existing
+        } else {
+            p = makePanel()
+            panel = p
+        }
+        titleText = title
+        p.title = title
+        messageLabel?.stringValue = message
+        iconLabel?.stringValue = "🎮"
+        position(p)
+        p.makeKeyAndOrderFront(nil)
+    }
+
+    @objc private func dismiss() { panel?.orderOut(nil) }
+
+    /// 供 --ui-snapshot 离屏渲染，不显示到屏幕上
+    func renderSnapshot(to path: String) {
+        let p = makePanel()
+        p.title = "云·绝区零 排队成功 🎮"
+        messageLabel?.stringValue = "已进入游戏，快去登录吧！（最后一次排队：前方 279 位）"
+        p.contentView?.layoutSubtreeIfNeeded()
+        if let v = p.contentView { snapshotPNG(of: v, to: path) }
+    }
+}
+
+// MARK: - 跟随游戏（LaunchAgent 看门狗：游戏开→监控开，游戏退→监控关）
+
+enum GameFollow {
+    static let label = appBundleID + ".watchdog"
+    static var plistURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/LaunchAgents/\(label).plist")
+    }
+    static var isInstalled: Bool { FileManager.default.fileExists(atPath: plistURL.path) }
+
+    @discardableResult
+    private static func launchctl(_ args: [String]) -> Bool {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        p.arguments = args
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return false }
+        p.waitUntilExit()
+        return p.terminationStatus == 0
+    }
+
+    /// 只在「未安装 / 指向的可执行文件变了 / 服务未加载」时重装。
+    /// 避免每次监控启动都 bootout+bootstrap 一次看门狗（会短暂杀掉父进程，极端情况下连带杀掉自己）。
+    static func installIfNeeded() {
+        let executable = Bundle.main.executableURL?.path
+            ?? "/Applications/云绝区零排队监控.app/Contents/MacOS/zzz-monitor"
+        let loaded = launchctl(["print", "gui/\(getuid())/\(label)"])
+        if isInstalled, loaded,
+           let data = try? Data(contentsOf: plistURL),
+           let dict = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+           let args = dict["ProgramArguments"] as? [String],
+           args.first == executable {
+            return   // 已就位，不折腾
+        }
+        install()
+    }
+
+    static func install() {
+        let executable = Bundle.main.executableURL?.path
+            ?? "/Applications/云绝区零排队监控.app/Contents/MacOS/zzz-monitor"
+        let plist: [String: Any] = [
+            "Label": label,
+            "ProgramArguments": [executable, "--watchdog"],
+            "RunAtLoad": true,
+            "KeepAlive": true,
+        ]
+        try? FileManager.default.createDirectory(at: plistURL.deletingLastPathComponent(),
+                                                 withIntermediateDirectories: true)
+        _ = (plist as NSDictionary).write(to: plistURL, atomically: true)
+        let gui = "gui/\(getuid())"
+        _ = launchctl(["bootout", "\(gui)/\(label)"])   // 忽略“未加载”报错，确保干净重建
+        _ = launchctl(["bootstrap", gui, plistURL.path])
+        log("🔗 联动看门狗已安装并启动（LaunchAgent: \(label)）")
+    }
+
+    static func uninstall() {
+        _ = launchctl(["bootout", "gui/\(getuid())/\(label)"])
+        try? FileManager.default.removeItem(at: plistURL)
+        log("🔗 联动看门狗已卸载（游戏开关不再联动）")
+    }
+}
+
+/// 判断运行中的应用是否是「云·绝区零」（排除监控自身；原生端「绝区零」不算）
+func isGameAppName(_ name: String, bundleID: String?, executableName: String) -> Bool {
+    if bundleID == appBundleID { return false }
+    if executableName.contains("云·绝区零") { return true }
+    return name.contains("云") && name.contains("绝区零")
+}
+
+/// ScreenCaptureKit：按窗口抓取内容（窗口可以被完全遮挡，不会被带到前台）
+func captureWindowCore(_ win: GameWindow) async throws -> CGImage {
+    let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
+    guard let scWin = content.windows.first(where: { $0.windowID == win.id }) else {
+        throw CaptureError.windowNotFound
+    }
+    let filter = SCContentFilter(desktopIndependentWindow: scWin)
+    let cfg = SCStreamConfiguration()
+    // 排队弹窗文字很大，1920 宽足够 OCR，比 2560 省约 40% 的 OCR 时间
+    let scale = min(2.0, 1920 / max(win.bounds.width, 1), 1280 / max(win.bounds.height, 1))
+    cfg.width = max(2, Int(win.bounds.width * scale))
+    cfg.height = max(2, Int(win.bounds.height * scale))
+    cfg.showsCursor = false
+    cfg.ignoreShadowsSingleWindow = true
+    return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+}
+
+/// 用 pgrep 锚定检测监控进程是否存活（排除 --watchdog 自身）。
+/// 不能用 NSRunningApplication：LS 幽灵记录会让它误报「正在运行」。
+func monitorProcessAlive() -> Bool {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+    p.arguments = ["-f", "MacOS/zzz-monitor$"]
+    let pipe = Pipe()
+    p.standardOutput = pipe
+    p.standardError = FileHandle.nullDevice
+    do { try p.run() } catch { return false }
+    let out = pipe.fileHandleForReading.readDataToEndOfFile()
+    p.waitUntilExit()
+    guard p.terminationStatus == 0,
+          let s = String(data: out, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !s.isEmpty else { return false }
+    return true
+}
+
+/// 看门狗模式（--watchdog，由 LaunchAgent 随登录拉起，KeepAlive 保活）
+func runWatchdog() {
+    // ⚠️ 不要创建 NSApplication：否则本进程会以同一 Bundle ID 注册为「运行中的应用」，
+    //    Launchpad/Finder/open 的启动请求都会被 LS 当作「已运行，激活即可」而静默失效。
+    //    这里只需要主 RunLoop 驱动 Timer 与 NSWorkspace 通知。
+
+    func isGame(_ a: NSRunningApplication) -> Bool {
+        isGameAppName(a.localizedName ?? "", bundleID: a.bundleIdentifier,
+                      executableName: a.executableURL?.lastPathComponent ?? "")
+    }
+    /// 直接运行可执行文件启动监控。
+    /// LaunchServices 对本应用曾三次静默失败（幽灵记录/签名评估），一律绕过它。
+    func launchMonitor() {
+        let p = Process()
+        p.executableURL = Bundle.main.executableURL
+        do {
+            try p.run()
+            log("🚀 已直接启动监控")
+        } catch {
+            log("❌ 启动监控失败: \(error.localizedDescription)")
+        }
+    }
+    func quitMonitor() {
+        for a in NSRunningApplication.runningApplications(withBundleIdentifier: appBundleID) {
+            a.terminate()
+        }
+    }
+
+    if NSWorkspace.shared.runningApplications.contains(where: isGame) {
+        if monitorProcessAlive() {
+            log("👀 看门狗启动：云绝区零在运行，监控已运行 → 无需拉起")
+        } else {
+            log("👀 看门狗启动：云绝区零在运行，监控未运行 → 直接启动监控")
+            launchMonitor()
+        }
+    } else {
+        log("👀 看门狗启动：等待云绝区零打开…")
+    }
+    let center = NSWorkspace.shared.notificationCenter
+    center.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { note in
+        guard let a = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+              isGame(a) else { return }
+        log("👀 检测到云绝区零启动 → 直接启动监控")
+        launchMonitor()
+    }
+    center.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { note in
+        guard let a = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+              isGame(a) else { return }
+        log("👋 检测到云绝区零退出 → 同步关闭监控")
+        quitMonitor()
+    }
+    // 自愈：游戏在运行但监控不在时，定期补拉起（直接启动，每 15 秒直到成功）。
+    // 检测存活必须用 pgrep——幽灵 LS 记录会骗过 NSRunningApplication。
+    var missingCycles = 0
+    Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { _ in
+        guard NSWorkspace.shared.runningApplications.contains(where: isGame) else {
+            missingCycles = 0
+            return
+        }
+        if monitorProcessAlive() {
+            missingCycles = 0
+            return
+        }
+        missingCycles += 1
+        log("👀 监控未在运行（游戏运行中）→ 直接启动监控（第 \(missingCycles) 次）")
+        launchMonitor()
+    }
+    RunLoop.main.run()   // 纯 RunLoop：驱动 Timer 与 NSWorkspace 通知，不注册为应用
+}
+
+// MARK: - 提醒效果示意图（手绘 mock，用于设置窗口预览）
+
+@MainActor
+enum NotificationMock {
+    static func image(for style: NotifyStyle) -> NSImage {
+        let pts = NSSize(width: 340, height: 118)
+        let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 680, pixelsHigh: 236,
+                                   bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                   colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+        rep.size = pts   // 2x 渲染，retina 下清晰
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        NSGradient(colors: [NSColor(red: 0.38, green: 0.49, blue: 0.65, alpha: 1),
+                            NSColor(red: 0.19, green: 0.26, blue: 0.40, alpha: 1)])?
+            .draw(in: NSRect(origin: .zero, size: pts), angle: -90)
+        if style == .banner || style == .both { drawBanner(pts, compact: style == .both) }
+        if style == .alert || style == .both { drawAlert(pts, compact: style == .both) }
+        NSGraphicsContext.restoreGraphicsState()
+        let img = NSImage(size: pts)
+        img.addRepresentation(rep)
+        return img
+    }
+
+    private static func text(_ s: String, size: CGFloat, weight: NSFont.Weight = .regular,
+                             color: NSColor, at p: NSPoint) {
+        NSAttributedString(string: s,
+                           attributes: [.font: NSFont.systemFont(ofSize: size, weight: weight),
+                                        .foregroundColor: color]).draw(at: p)
+    }
+
+    private static func drawBanner(_ area: NSSize, compact: Bool) {
+        let w: CGFloat = compact ? 160 : 190, h: CGFloat = compact ? 40 : 48
+        let card = NSRect(x: area.width - w - 12, y: area.height - h - 10, width: w, height: h)
+        let path = NSBezierPath(roundedRect: card, xRadius: 10, yRadius: 10)
+        NSColor(white: 0.12, alpha: 0.9).setFill()
+        path.fill()
+        NSAttributedString(string: "⏳", attributes: [.font: NSFont.systemFont(ofSize: compact ? 16 : 20)])
+            .draw(at: NSPoint(x: card.minX + 10, y: card.midY - (compact ? 9 : 12)))
+        text("云·绝区零 排队成功 🎮", size: compact ? 8.5 : 10, weight: .semibold, color: .white,
+             at: NSPoint(x: card.minX + (compact ? 30 : 38), y: card.maxY - (compact ? 16 : 19)))
+        text("已进入游戏，快去登录吧！", size: compact ? 7.5 : 9, color: NSColor(white: 1, alpha: 0.75),
+             at: NSPoint(x: card.minX + (compact ? 30 : 38), y: card.maxY - (compact ? 28 : 34)))
+    }
+
+    private static func drawAlert(_ area: NSSize, compact: Bool) {
+        let w: CGFloat = compact ? 190 : 210, h: CGFloat = compact ? 84 : 96
+        let card = NSRect(x: compact ? 14 : (area.width - w) / 2, y: 8, width: w, height: h)
+        let path = NSBezierPath(roundedRect: card, xRadius: 8, yRadius: 8)
+        NSColor(calibratedWhite: 0.95, alpha: 0.98).setFill()
+        path.fill()
+        NSColor(white: 0.7, alpha: 1).setStroke()
+        path.lineWidth = 1
+        path.stroke()
+        for (i, c) in [NSColor.systemRed, NSColor.systemYellow, NSColor.systemGreen].enumerated() {
+            c.setFill()
+            NSBezierPath(ovalIn: NSRect(x: card.minX + 9 + CGFloat(i) * 12, y: card.maxY - 14, width: 7, height: 7)).fill()
+        }
+        text("云·绝区零 排队成功 🎮", size: compact ? 9 : 10.5, weight: .semibold, color: .black,
+             at: NSPoint(x: card.minX + 12, y: card.maxY - (compact ? 32 : 36)))
+        text("已进入游戏，快去登录吧！", size: compact ? 8 : 9, color: NSColor(white: 0.25, alpha: 1),
+             at: NSPoint(x: card.minX + 12, y: card.maxY - (compact ? 46 : 52)))
+        let btn = NSRect(x: card.maxX - 60, y: card.minY + 8, width: 50, height: 18)
+        let bp = NSBezierPath(roundedRect: btn, xRadius: 4, yRadius: 4)
+        NSColor.controlAccentColor.setFill()
+        bp.fill()
+        text("知道了", size: 9, color: .white, at: NSPoint(x: btn.minX + 12, y: btn.minY + 4))
+    }
+}
+
+// MARK: - 设置窗口
+
+@MainActor
+final class SettingsWindow: NSObject, NSWindowDelegate {
+    static let shared = SettingsWindow()
+    private var window: NSWindow?
+    private var preview: NSImageView!
+    private var caption: NSTextField!
+    private var intervalLabel: NSTextField!
+    private var authLabel: NSTextField!
+    private var contentStack: NSStackView?
+    private var intervalSlider: NSSlider!
+    private var pendingInterval: Int?
+    private var nearCheckbox: NSButton!
+    private var nearStepper: NSStepper!
+    private var nearLabel: NSTextField!
+    private var fastCheckbox: NSButton!
+    private var fastThresholdStepper: NSStepper!
+    private var fastIntervalStepper: NSStepper!
+    private var fastThresholdValue: NSTextField!
+    private var fastIntervalValue: NSTextField!
+    private var fastTextLabels: [NSTextField] = []
+
+    override init() {
+        super.init()
+        NotificationCenter.default.addObserver(forName: .notifyAuthChanged, object: nil,
+                                               queue: .main) { [weak self] _ in
+            self?.refreshAuth()
+        }
+    }
+
+    func show() {
+        if let w = window {
+            w.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            refreshAuth()
+            return
+        }
+        let w = makeWindow()
+        window = w
+        w.center()
+        w.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        refreshAuth()
+        AppNotifications.refresh()
+    }
+
+    /// 建窗 + 按内容自适应高度（避免底部大片空白）
+    private func makeWindow() -> NSWindow {
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 486),
+                         styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        w.title = "云绝区零排队监控 · 设置"
+        w.isReleasedWhenClosed = false
+        w.delegate = self
+        build(w.contentView!)
+        let needed = (contentStack?.fittingSize.height ?? 440) + 40
+        w.setContentSize(NSSize(width: 400, height: max(380, needed)))
+        return w
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        window = nil   // 下次打开按最新设置重建
+    }
+
+    private func authText() -> String {
+        switch AppNotifications.status {
+        case .authorized, .provisional:
+            return "✅ 已允许通知，横幅可用"
+        case .denied:
+            return "❌ 通知已被拒绝：横幅不可用（提醒会自动改用弹窗，不会漏）"
+        case .notDetermined:
+            return "⏳ 尚未授权：点「请求权限」开启横幅"
+        default:
+            return "⚠️ 通知状态未知：横幅可能不可用"
+        }
+    }
+
+    func refreshAuth() {
+        guard window != nil, let l = authLabel else { return }
+        l.stringValue = authText()
+        l.textColor = AppNotifications.authorized ? .secondaryLabelColor : .systemOrange
+    }
+
+    /// 离屏渲染设置窗口（--ui-snapshot 用，不显示到屏幕）
+    func renderSnapshot(to path: String) {
+        let w = makeWindow()
+        window = w
+        w.contentView?.layoutSubtreeIfNeeded()
+        refreshAuth()
+        w.contentView?.layoutSubtreeIfNeeded()
+        if let v = w.contentView { snapshotPNG(of: v, to: path) }
+        window = nil
+    }
+
+    private func section(_ text: String) -> NSTextField {
+        let l = NSTextField(labelWithString: text)
+        l.font = .systemFont(ofSize: 12, weight: .semibold)
+        return l
+    }
+
+    private func note(_ text: String) -> NSTextField {
+        let l = NSTextField(labelWithString: text)
+        l.font = .systemFont(ofSize: 10)
+        l.textColor = .secondaryLabelColor
+        l.lineBreakMode = .byWordWrapping
+        l.preferredMaxLayoutWidth = 368
+        return l
+    }
+
+    private func captionText(_ style: NotifyStyle) -> String {
+        switch style {
+        case .banner: return "示意图：系统横幅 —— 屏幕右上角滑出，数秒后自动收起（可在通知中心回看）"
+        case .alert:  return "示意图：浮动弹窗 —— 置顶显示、不自动消失，点「知道了」关闭（挂机防错过）"
+        case .both:   return "示意图：横幅 + 弹窗同时出现，双保险"
+        }
+    }
+
+    private func build(_ root: NSView) {
+        let s = Settings.shared
+
+        let styleSeg = NSSegmentedControl(labels: ["横幅", "弹窗", "横幅+弹窗"],
+                                          trackingMode: .selectOne, target: self,
+                                          action: #selector(styleChanged(_:)))
+        styleSeg.selectedSegment = [NotifyStyle.banner, .alert, .both].firstIndex(of: s.notifyStyle) ?? 0
+
+        preview = NSImageView()
+        preview.image = NotificationMock.image(for: s.notifyStyle)
+        preview.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            preview.widthAnchor.constraint(equalToConstant: 340),
+            preview.heightAnchor.constraint(equalToConstant: 118),
+        ])
+
+        caption = note(captionText(s.notifyStyle))
+
+        let soundBtn = NSButton(checkboxWithTitle: "提示音（提醒时播放 Glass 音效）",
+                                target: self, action: #selector(soundChanged(_:)))
+        soundBtn.state = s.soundOn ? .on : .off
+
+        intervalLabel = NSTextField(labelWithString: "\(s.intervalEffective) 秒")
+        intervalSlider = NSSlider(value: Double(s.intervalEffective), minValue: 15, maxValue: 300,
+                                  target: self, action: #selector(intervalChanged(_:)))
+        intervalSlider.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([intervalSlider.widthAnchor.constraint(equalToConstant: 150)])
+        let applyBtn = NSButton(title: "应用更改", target: self, action: #selector(applyIntervalTapped))
+        applyBtn.bezelStyle = .rounded
+        applyBtn.controlSize = .small
+
+        let intervalRow = NSStackView(views: [section("识别间隔"), intervalSlider, intervalLabel, applyBtn])
+        intervalRow.spacing = 8
+
+        nearCheckbox = NSButton(checkboxWithTitle: "临近提醒：快到号时额外提醒一次",
+                                target: self, action: #selector(nearToggled(_:)))
+        nearCheckbox.state = s.nearAlertEnabled ? .on : .off
+
+        nearStepper = NSStepper()
+        nearStepper.minValue = 1
+        nearStepper.maxValue = 99
+        nearStepper.increment = 1
+        nearStepper.doubleValue = Double(s.nearAlertCount)
+        nearStepper.target = self
+        nearStepper.action = #selector(nearCountChanged(_:))
+        nearStepper.controlSize = .small
+        nearLabel = NSTextField(labelWithString: "前方少于 \(s.nearAlertCount) 位时提醒")
+        nearLabel.font = .systemFont(ofSize: 11)
+        nearLabel.textColor = .secondaryLabelColor
+        let nearRow = NSStackView(views: [nearStepper, nearLabel])
+        nearRow.spacing = 8
+
+        fastCheckbox = NSButton(checkboxWithTitle: "人数少时自动加快识别",
+                                target: self, action: #selector(fastToggled(_:)))
+        fastCheckbox.state = s.fastEnabled ? .on : .off
+
+        fastThresholdStepper = NSStepper()
+        fastThresholdStepper.minValue = 1
+        fastThresholdStepper.maxValue = 99
+        fastThresholdStepper.increment = 1
+        fastThresholdStepper.doubleValue = Double(s.fastThreshold)
+        fastThresholdStepper.target = self
+        fastThresholdStepper.action = #selector(fastThresholdChanged(_:))
+        fastThresholdStepper.controlSize = .small
+
+        fastIntervalStepper = NSStepper()
+        fastIntervalStepper.minValue = 5
+        fastIntervalStepper.maxValue = 120
+        fastIntervalStepper.increment = 5
+        fastIntervalStepper.doubleValue = Double(s.fastInterval)
+        fastIntervalStepper.target = self
+        fastIntervalStepper.action = #selector(fastIntervalChanged(_:))
+        fastIntervalStepper.controlSize = .small
+
+        let fastLabelA = NSTextField(labelWithString: "少于")
+        let fastLabelB = NSTextField(labelWithString: "位时，每")
+        let fastLabelC = NSTextField(labelWithString: "秒识别一次")
+        fastThresholdValue = NSTextField(labelWithString: "\(s.fastThreshold)")
+        fastIntervalValue = NSTextField(labelWithString: "\(s.fastInterval)")
+        for l in [fastLabelA, fastLabelB, fastLabelC, fastThresholdValue!, fastIntervalValue!] {
+            l.font = .systemFont(ofSize: 11)
+            l.textColor = .secondaryLabelColor
+        }
+        fastThresholdValue.font = .monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
+        fastIntervalValue.font = .monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
+        fastThresholdValue.textColor = .labelColor
+        fastIntervalValue.textColor = .labelColor
+        fastTextLabels = [fastLabelA, fastLabelB, fastLabelC]
+        let fastRow = NSStackView(views: [fastLabelA, fastThresholdValue, fastThresholdStepper,
+                                          fastLabelB, fastIntervalValue, fastIntervalStepper,
+                                          fastLabelC])
+        fastRow.spacing = 5
+
+        let followBtn = NSButton(checkboxWithTitle: "跟随云绝区零：游戏打开自动启动监控，退出同步关闭",
+                                 target: self, action: #selector(followChanged(_:)))
+        followBtn.state = s.followGame ? .on : .off
+
+        let powerBtn = NSButton(checkboxWithTitle: "监控期间防止 Mac 空闲休眠（合盖仍会睡）",
+                                target: self, action: #selector(powerChanged(_:)))
+        powerBtn.state = s.keepAwake ? .on : .off
+
+        let tryBtn = NSButton(title: "试一试当前效果", target: self, action: #selector(tryNotify))
+        tryBtn.bezelStyle = .rounded
+
+        authLabel = NSTextField(labelWithString: authText())
+        authLabel.font = .systemFont(ofSize: 11)
+        authLabel.textColor = AppNotifications.authorized ? .secondaryLabelColor : .systemOrange
+        authLabel.lineBreakMode = .byWordWrapping
+        authLabel.preferredMaxLayoutWidth = 368
+
+        let requestBtn = NSButton(title: "请求权限", target: self, action: #selector(requestAuthTapped))
+        requestBtn.bezelStyle = .rounded
+        requestBtn.controlSize = .small
+        let sysBtn = NSButton(title: "打开系统通知设置", target: self,
+                              action: #selector(openNotifySettingsTapped))
+        sysBtn.bezelStyle = .rounded
+        sysBtn.controlSize = .small
+
+        let stack = NSStackView(views: [
+            section("提醒方式"),
+            styleSeg,
+            preview,
+            caption,
+            intervalRow,
+            section("临近提醒"),
+            nearCheckbox,
+            nearRow,
+            note("低于阈值只提醒一次；临近时的识别频率由下方「加速识别」控制。"),
+            section("加速识别"),
+            fastCheckbox,
+            fastRow,
+            note("人数进入设定范围后自动提速；不会比基础间隔更慢。"),
+            soundBtn,
+            section("系统通知权限"),
+            authLabel,
+            NSStackView(views: [requestBtn, sysBtn]),
+            followBtn,
+            powerBtn,
+            note("关闭防休眠可省电，但系统睡着时无法识别（合盖不受本开关控制）。"),
+            NSStackView(views: [tryBtn, note("用当前设置真实发一条提醒")]),
+        ])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 9
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        contentStack = stack
+        root.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: root.topAnchor, constant: 16),
+            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
+            stack.trailingAnchor.constraint(lessThanOrEqualTo: root.trailingAnchor, constant: -16),
+        ])
+        updateNearEnabled()
+        updateFastEnabled()
+    }
+
+    @objc private func styleChanged(_ sender: NSSegmentedControl) {
+        let style = [NotifyStyle.banner, .alert, .both][sender.selectedSegment]
+        Settings.shared.notifyStyle = style
+        preview.image = NotificationMock.image(for: style)
+        caption.stringValue = captionText(style)
+    }
+
+    @objc private func soundChanged(_ sender: NSButton) {
+        Settings.shared.soundOn = sender.state == .on
+    }
+
+    @objc private func intervalChanged(_ sender: NSSlider) {
+        let v = Int((sender.doubleValue / 5).rounded() * 5)
+        pendingInterval = v
+        intervalLabel.stringValue = "\(v) 秒（未应用）"
+        intervalLabel.textColor = .systemOrange
+    }
+
+    @objc private func applyIntervalTapped() {
+        let v = pendingInterval ?? Int(intervalSlider.doubleValue.rounded())
+        Settings.shared.storedInterval = v
+        pendingInterval = nil
+        intervalLabel.stringValue = "\(v) 秒"
+        intervalLabel.textColor = .labelColor
+        log("识别间隔已改为 \(v) 秒（立即生效）")
+        // 打断当前长睡眠：马上按新间隔跑一轮，主界面同步刷新
+        StatusUI.current?.monitor?.requestCheckNow()
+        MainWindow.shared.refreshDetail()
+    }
+
+    @objc private func nearToggled(_ sender: NSButton) {
+        Settings.shared.nearAlertEnabled = sender.state == .on
+        updateNearEnabled()
+    }
+
+    @objc private func nearCountChanged(_ sender: NSStepper) {
+        Settings.shared.nearAlertCount = Int(sender.doubleValue)
+        nearLabel.stringValue = "前方少于 \(Settings.shared.nearAlertCount) 位时提醒"
+        MainWindow.shared.refreshDetail()
+    }
+
+    @objc private func fastToggled(_ sender: NSButton) {
+        Settings.shared.fastEnabled = sender.state == .on
+        updateFastEnabled()
+        MainWindow.shared.refreshDetail()
+    }
+
+    @objc private func fastThresholdChanged(_ sender: NSStepper) {
+        Settings.shared.fastThreshold = Int(sender.doubleValue)
+        fastThresholdValue?.stringValue = "\(Settings.shared.fastThreshold)"
+        MainWindow.shared.refreshDetail()
+    }
+
+    @objc private func fastIntervalChanged(_ sender: NSStepper) {
+        Settings.shared.fastInterval = Int(sender.doubleValue)
+        fastIntervalValue?.stringValue = "\(Settings.shared.fastInterval)"
+        MainWindow.shared.refreshDetail()
+    }
+
+    private func updateFastEnabled() {
+        let on = (fastCheckbox?.state ?? .off) == .on
+        fastThresholdStepper?.isEnabled = on
+        fastIntervalStepper?.isEnabled = on
+        fastThresholdValue?.textColor = on ? .labelColor : .tertiaryLabelColor
+        fastIntervalValue?.textColor = on ? .labelColor : .tertiaryLabelColor
+        for l in fastTextLabels { l.textColor = on ? .secondaryLabelColor : .tertiaryLabelColor }
+    }
+
+    @objc private func powerChanged(_ sender: NSButton) {
+        Settings.shared.keepAwake = sender.state == .on
+        GUIApp.applyPowerSetting()
+        log("电源设置已更新：\(sender.state == .on ? "监控期间防止空闲休眠" : "允许空闲休眠")")
+    }
+
+    private func updateNearEnabled() {
+        let on = (nearCheckbox?.state ?? .off) == .on
+        nearStepper?.isEnabled = on
+        nearLabel?.textColor = on ? .secondaryLabelColor : .tertiaryLabelColor
+    }
+
+    @objc private func followChanged(_ sender: NSButton) {
+        let on = sender.state == .on
+        Settings.shared.followGame = on
+        if on { GameFollow.install() } else { GameFollow.uninstall() }
+    }
+
+    @objc private func tryNotify() {
+        deliverNotification(title: "云绝区零监控 · 测试", message: "这就是当前设置的提醒效果 ✅")
+        log("测试提醒已按当前设置发送（\(Settings.shared.notifyStyle.description)）")
+    }
+
+    @objc private func requestAuthTapped() {
+        AppNotifications.requestAgain()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in self?.refreshAuth() }
+    }
+
+    @objc private func openNotifySettingsTapped() {
+        AppNotifications.openSystemSettings()
+    }
+}
+
+// MARK: - 主界面窗口（状态仪表盘 + 实时日志 + 快捷操作）
+
+@MainActor
+final class MainWindow: NSObject, NSWindowDelegate {
+    static let shared = MainWindow()
+    weak var monitor: Monitor?
+    private var window: NSWindow?
+    private var logObserver: NSObjectProtocol?
+    private var statusIcon: NSImageView!
+    private var statusTitle: NSTextField!
+    private var statusDetail: NSTextField!
+    private var authHint: NSTextField!
+    private var logView: NSTextView!
+
+    private var logFileURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/云绝区零排队监控.log")
+    }
+
+    func show() {
+        if let w = window {
+            w.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 460),
+                         styleMask: [.titled, .closable, .miniaturizable],
+                         backing: .buffered, defer: false)
+        w.title = "云绝区零排队监控"
+        w.isReleasedWhenClosed = false
+        w.delegate = self
+        build(w.contentView!)
+        window = w
+        if let s = StatusUI.current?.lastStatus {
+            applyStatus(status: s.text, detail: s.detail, symbol: s.symbol)
+        }
+        loadHistoryLog()
+        w.center()
+        w.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        refreshAuthHint()
+        logObserver = NotificationCenter.default.addObserver(
+            forName: .monitorLogLine, object: nil, queue: .main) { [weak self] note in
+            guard let self, let line = note.userInfo?["line"] as? String else { return }
+            self.appendLog(line)
+        }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        window = nil
+        if let o = logObserver { NotificationCenter.default.removeObserver(o) }
+        logObserver = nil
+    }
+
+    func applyStatus(status: String, detail: String, symbol: String) {
+        guard window != nil else { return }
+        statusTitle.stringValue = status
+        statusDetail.stringValue = detail
+        statusIcon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: status)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 34, weight: .regular))
+    }
+
+    /// 设置变更后立即刷新第二行（不必等下一轮识别）
+    func refreshDetail() {
+        guard window != nil, let m = monitor else { return }
+        statusDetail.stringValue = m.currentDetailText()
+    }
+
+    private func loadHistoryLog() {
+        // 按「字节回退 + 丢弃被截断的首行」读取，最后用容错解码。
+        // 旧写法 String(data: suffix(12000), encoding: .utf8) 会因截断多字节中文而返回 nil → 历史区全空。
+        guard let fh = try? FileHandle(forReadingFrom: logFileURL) else { return }
+        defer { try? fh.close() }
+        let size = (try? fh.seekToEnd()) ?? 0
+        let want: UInt64 = 12000
+        let start = size > want ? size - want : 0
+        try? fh.seek(toOffset: start)
+        var data = fh.readDataToEndOfFile()
+        if start > 0, let nl = data.firstIndex(of: 0x0A) {
+            data = data.subdata(in: data.index(after: nl)..<data.endIndex)   // 丢掉半行
+        }
+        logView.string = String(decoding: data, as: UTF8.self)
+        logView.font = .monospacedSystemFont(ofSize: 10, weight: .regular)
+        logView.textColor = .labelColor
+        scrollToEnd()
+    }
+
+    /// 横幅不可用时在界面上直说，避免用户以为「提醒坏了」
+    func refreshAuthHint() {
+        guard window != nil, let hint = authHint else { return }
+        let wantsBanner = Settings.shared.notifyStyle != .alert
+        if AppNotifications.authorized || !wantsBanner {
+            hint.isHidden = true
+        } else {
+            hint.isHidden = false
+            hint.stringValue = "⚠️ 系统通知未授权：横幅不可用，提醒会自动改用弹窗（设置… 里可一键开启）"
+        }
+    }
+
+    /// 离屏渲染主界面（--ui-snapshot 用，不显示到屏幕）
+    func renderSnapshot(to path: String) {
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 460),
+                         styleMask: [.titled, .closable, .miniaturizable],
+                         backing: .buffered, defer: false)
+        w.title = "云绝区零排队监控"
+        build(w.contentView!)
+        window = w
+        // 文档截图用示例日志（不读取真实日志，避免把个人排队信息带进开源仓库）
+        logView.string = """
+        [20:03:41] 🚶 排队中（前方 213 位）｜截图 53ms · OCR 312ms
+        [20:04:41] ⚡️ 前方少于 10 位，识别间隔自动加快到 30 秒
+        [20:04:41] 🚶 排队中（前方 9 位）｜截图 51ms · OCR 305ms
+        [20:05:11] ⏰ 临近提醒：前方 4 位（阈值：少于 5 位），已发送
+        [20:06:11] 🔍 首次检测到疑似游戏画面 → 提高识别频率与分辨率（2560px）确认
+        [20:06:16] 🎉 排队成功，已进入游戏！提醒已发送（弹窗，登录页特征确认）。
+        [20:06:16] 💤 已休眠：游戏运行期间不再截图与 OCR。
+        """
+        applyStatus(status: "排队中（前方 9 位）",
+                    detail: "每 180 秒检查 · 加速 30s · 上次 20:04:41", symbol: "hourglass")
+        refreshAuthHint()
+        w.contentView?.layoutSubtreeIfNeeded()
+        if let v = w.contentView { snapshotPNG(of: v, to: path) }
+        window = nil
+    }
+
+    private func appendLog(_ line: String) {
+        logView.textStorage?.append(NSAttributedString(
+            string: line + "\n",
+            attributes: [.font: NSFont.monospacedSystemFont(ofSize: 10, weight: .regular),
+                         .foregroundColor: NSColor.labelColor]))
+        trimOldLines(400)
+        scrollToEnd()
+    }
+
+    private func trimOldLines(_ keep: Int) {
+        guard let storage = logView.textStorage else { return }
+        let s = storage.string as NSString
+        var breaks = 0
+        var idx = s.length
+        while idx > 0, breaks <= keep {
+            idx -= 1
+            if s.character(at: idx) == 0x0A { breaks += 1 }
+        }
+        if breaks > keep { storage.deleteCharacters(in: NSRange(location: 0, length: idx + 1)) }
+    }
+
+    private func scrollToEnd() {
+        logView.scrollRangeToVisible(NSRange(location: (logView.string as NSString).length, length: 0))
+    }
+
+    private func build(_ root: NSView) {
+        statusIcon = NSImageView()
+        statusIcon.image = NSImage(systemSymbolName: "questionmark.circle", accessibilityDescription: nil)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 34, weight: .regular))
+        statusTitle = NSTextField(labelWithString: "启动中…")
+        statusTitle.font = .systemFont(ofSize: 16, weight: .semibold)
+        statusDetail = NSTextField(labelWithString: " ")
+        statusDetail.font = .systemFont(ofSize: 11)
+        statusDetail.textColor = .secondaryLabelColor
+
+        let titleBlock = NSStackView(views: [statusTitle, statusDetail])
+        titleBlock.orientation = .vertical
+        titleBlock.alignment = .leading
+        titleBlock.spacing = 3
+        let header = NSStackView(views: [statusIcon, titleBlock])
+        header.orientation = .horizontal
+        header.alignment = .centerY
+        header.spacing = 12
+
+        authHint = NSTextField(labelWithString: " ")
+        authHint.font = .systemFont(ofSize: 10)
+        authHint.textColor = .systemOrange
+        authHint.lineBreakMode = .byWordWrapping
+        authHint.preferredMaxLayoutWidth = 440
+        authHint.isHidden = true
+
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.borderType = .bezelBorder
+        logView = NSTextView()
+        logView.isEditable = false
+        logView.font = .monospacedSystemFont(ofSize: 10, weight: .regular)
+        logView.autoresizingMask = [.width]
+        logView.isVerticallyResizable = true
+        logView.isHorizontallyResizable = false
+        logView.textContainer?.widthTracksTextView = true
+        logView.backgroundColor = .textBackgroundColor
+        scroll.documentView = logView
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+
+        let checkBtn = NSButton(title: "立即检查", target: self, action: #selector(checkNowTapped))
+        checkBtn.bezelStyle = .rounded
+        let testBtn = NSButton(title: "测试提醒", target: self, action: #selector(testNotifyTapped))
+        testBtn.bezelStyle = .rounded
+        let settingsBtn = NSButton(title: "设置…", target: self, action: #selector(settingsTapped))
+        settingsBtn.bezelStyle = .rounded
+        let logBtn = NSButton(title: "打开日志文件", target: self, action: #selector(logFileTapped))
+        logBtn.bezelStyle = .rounded
+        let buttons = NSStackView(views: [checkBtn, testBtn, settingsBtn, logBtn])
+        buttons.orientation = .horizontal
+        buttons.spacing = 10
+
+        let stack = NSStackView(views: [header, authHint, scroll, buttons])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 14
+        stack.distribution = .fill
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: root.topAnchor, constant: 16),
+            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
+            stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
+            stack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -14),
+            scroll.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 260),
+        ])
+    }
+
+    @objc private func checkNowTapped() {
+        monitor?.requestCheckNow()
+        log("已请求立即检查")
+    }
+
+    @objc private func testNotifyTapped() {
+        deliverNotification(title: "云绝区零监控 · 测试", message: "这就是当前设置的提醒效果 ✅")
+    }
+
+    @objc private func settingsTapped() { SettingsWindow.shared.show() }
+
+    @objc private func logFileTapped() { NSWorkspace.shared.open(logFileURL) }
+}
+
+// MARK: - 菜单栏 UI（图形模式）
+
+@MainActor
+final class StatusUI: NSObject {
+    static var current: StatusUI?
+    let opts: Options
+    var monitor: Monitor?
+    private(set) var lastStatus: (text: String, detail: String, symbol: String)?
+    private var item: NSStatusItem!
+    private var statusLine: NSMenuItem!
+    private var detailLine: NSMenuItem!
+
+    init(opts: Options) {
+        self.opts = opts
+        super.init()
+    }
+
+    func install() {
+        item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        item.button?.image = NSImage(systemSymbolName: "questionmark.circle",
+                                     accessibilityDescription: "云绝区零排队监控")
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        statusLine = NSMenuItem(title: "状态：启动中…", action: nil, keyEquivalent: "")
+        statusLine.isEnabled = false
+        detailLine = NSMenuItem(title: " ", action: nil, keyEquivalent: "")
+        detailLine.isEnabled = false
+        menu.addItem(statusLine)
+        menu.addItem(detailLine)
+        menu.addItem(.separator())
+        let main = NSMenuItem(title: "主界面", action: #selector(showMainTapped), keyEquivalent: "m")
+        main.target = self
+        main.isEnabled = true
+        menu.addItem(main)
+        let check = NSMenuItem(title: "立即检查", action: #selector(checkNowTapped), keyEquivalent: "r")
+        check.target = self
+        check.isEnabled = true
+        let test = NSMenuItem(title: "测试提醒", action: #selector(testNotifyTapped), keyEquivalent: "t")
+        test.target = self
+        test.isEnabled = true
+        let settings = NSMenuItem(title: "设置…", action: #selector(openSettingsTapped), keyEquivalent: ",")
+        settings.target = self
+        settings.isEnabled = true
+        let quit = NSMenuItem(title: "退出", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        quit.isEnabled = true
+        menu.addItem(check)
+        menu.addItem(test)
+        menu.addItem(settings)
+        menu.addItem(.separator())
+        menu.addItem(quit)
+        item.menu = menu
+    }
+
+    func update(status: String, detail: String, symbol: String) {
+        statusLine.title = "状态：\(status)"
+        detailLine.title = detail
+        item.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: status)
+        lastStatus = (status, detail, symbol)
+        MainWindow.shared.applyStatus(status: status, detail: detail, symbol: symbol)
+    }
+
+    @objc private func showMainTapped() { MainWindow.shared.show() }
+
+    @objc private func checkNowTapped() { monitor?.requestCheckNow() }
+
+    @objc private func testNotifyTapped() {
+        deliverNotification(title: "云绝区零监控 · 测试", message: "这就是当前设置的提醒效果 ✅")
+        log("测试提醒已按当前设置发送（\(Settings.shared.notifyStyle.description)）")
+    }
+
+    @objc private func openSettingsTapped() {
+        SettingsWindow.shared.show()
+    }
+}
+
+/// 单实例锁：flock 在进程退出时自动释放，不会残留死锁（比查运行应用列表更可靠）
+/// 保存 fd 供「授权后自重启」时主动释放，避免新旧实例互相把对方顶掉。
+private var instanceLockFD: Int32 = -1
+
+private func acquireSingleInstanceLock() -> Bool {
+    let dir = NSHomeDirectory() + "/Library/Application Support"
+    try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    let path = dir + "/云绝区零排队监控.instance.lock"
+    let fd = open(path, O_CREAT | O_RDWR, 0o644)
+    guard fd >= 0 else { return true }   // 打不开就不阻塞启动
+    guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+        close(fd)
+        return false
+    }
+    instanceLockFD = fd
+    return true   // fd 保持打开，持锁至进程退出
+}
+
+/// 释放单实例锁（仅用于「退出前把接力棒交给新实例」）
+private func releaseSingleInstanceLock() {
+    guard instanceLockFD >= 0 else { return }
+    flock(instanceLockFD, LOCK_UN)
+    close(instanceLockFD)
+    instanceLockFD = -1
+}
+
+// MARK: - 图形模式入口（菜单栏应用，无 Dock 图标）
+
+@MainActor
+enum GUIApp {
+    static let bundleID = appBundleID
+    static var activity: NSObjectProtocol?   // 防 App Nap，保持定时准确
+
+    /// 重新申请电源断言：把「防 App Nap」和「是否阻止空闲休眠」分开控制
+    static func applyPowerSetting() {
+        if let a = activity {
+            ProcessInfo.processInfo.endActivity(a)
+            activity = nil
+        }
+        let options: ProcessInfo.ActivityOptions = Settings.shared.keepAwake
+            ? [.userInitiated]                              // 含 idleSystemSleepDisabled
+            : [.userInitiatedAllowingIdleSystemSleep]       // 只防 App Nap，允许空闲休眠
+        activity = ProcessInfo.processInfo.beginActivity(options: options,
+                                                         reason: "云绝区零排队监控")
+    }
+
+    static func run(opts: Options) {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+
+        // 已有实例在跑：请它亮出主界面，自己静默退出（不弹框不抢焦点）
+        guard acquireSingleInstanceLock() else {
+            DistributedNotificationCenter.default().post(
+                name: Notification.Name("\(appBundleID).showMain"), object: nil)
+            exit(0)
+        }
+
+        applyPowerSetting()   // 按设置申请电源断言（防 App Nap；可选防系统休眠）
+        log("电源策略：\(Settings.shared.keepAwake ? "监控期间防止空闲休眠" : "允许空闲休眠")")
+        runningAsGUIApp = true
+        if ProcessInfo.processInfo.environment["ZZZ_TEST"] != "1",
+           Settings.shared.followGame { GameFollow.installIfNeeded() }   // 幂等：仅在缺失/路径变化时重装
+
+        let monitor = Monitor(opts: opts, gui: true)
+        let ui = StatusUI(opts: opts)
+        ui.monitor = monitor
+        monitor.ui = ui
+        ui.install()
+        StatusUI.current = ui
+        MainWindow.shared.monitor = monitor
+        // 启动必亮主界面（手动点开或跟随游戏启动，都有可见反馈）
+        MainWindow.shared.show()
+        // 通知权限要在应用已经可见/激活之后再请求，否则系统弹窗可能被吞掉
+        AppNotifications.bootstrap()
+        // 用户去系统设置改过通知权限 → 回到应用时刷新状态与界面提示
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
+            AppNotifications.refresh()
+            MainWindow.shared.refreshAuthHint()
+        }
+        // 别的实例请求亮窗（重复启动时转交给本实例）
+        DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("\(appBundleID).showMain"), object: nil, queue: .main) { _ in
+            MainWindow.shared.show()
+        }
+        // 外部触发一条真实测试提醒（用于调试：notifyutil -p <bundle-id>.testNotify）
+        DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("\(appBundleID).testNotify"), object: nil, queue: .main) { _ in
+            log("🧪 收到外部测试提醒请求")
+            deliverNotification(title: "云绝区零监控 · 测试", message: "这就是当前设置的提醒效果 ✅")
+        }
+        Task.detached { await monitor.run() }
+        app.run()
+    }
+}
+
+// MARK: - 监控主循环
+
+final class Monitor {
+    let opts: Options
+    let gui: Bool
+    weak var ui: StatusUI?
+
+    // 截图缓存：复用 SCContentFilter，避免每轮重新枚举全部可共享窗口
+    private var cachedSC: (windowID: CGWindowID, filter: SCContentFilter)?
+
+    private let checkNowFlag = OSAllocatedUnfairLock<Bool>(initialState: false)
+    private var nextDelayOverride: TimeInterval?
+
+    private var permissionOK = CGPreflightScreenCaptureAccess()
+    private var permissionPrompted = false
+    private var seenQueue = false            // 本轮是否已观察到排队弹窗
+    private var lastCount: Int?              // 最近一次前方人数
+    private var notified = false             // 本轮是否已通知
+    private var confirming = false           // 排队弹窗消失后的快速确认阶段
+    private var confirmHits = 0
+    private var confirmDeadline = Date.distantFuture
+    private var lastGray: [UInt8]?
+    private var minimizedWarned = false
+    private var dormant = false               // 排队成功进游戏后：停止一切截图与 OCR
+    private var nearNotified = false          // 本次排队是否已发过「临近提醒」
+    private var nearLowHits = 0               // 连续读到「低于阈值」的次数（防 OCR 单帧误读）
+    private var gameTextHits = 0              // 确认阶段连续读到「登录页强特征」的次数
+    private var fastModeLogged = false        // 是否已记录「临近加速」
+    private(set) var lastCheckAt: Date?       // 最近一轮检查时间（界面展示用）
+
+    init(opts: Options, gui: Bool = false) {
+        self.opts = opts
+        self.gui = gui
+    }
+
+    func requestCheckNow() {
+        checkNowFlag.withLock { $0 = true }
+    }
+
+    /// 本轮实际使用的间隔：人数少于阈值时自动加快（阈值/间隔均可设置）
+    func effectiveInterval() -> Int {
+        let s = Settings.shared
+        let base = s.intervalEffective
+        guard seenQueue, !notified else { return base }
+        return acceleratedInterval(base: base, fastThreshold: s.fastThreshold,
+                                   fastInterval: s.fastInterval, enabled: s.fastEnabled,
+                                   count: lastCount)
+    }
+
+    /// 主界面状态卡第二行（设置变更后可立即刷新，无需等下一轮）
+    func currentDetailText() -> String {
+        let base = Settings.shared.intervalEffective
+        let actual = effectiveInterval()
+        let speed = actual < base ? " · 加速 \(actual)s" : ""
+        let last = lastCheckAt.map { logFormatter.string(from: $0) } ?? "—"
+        return "每 \(base) 秒检查\(speed) · 上次 \(last)"
+    }
+
+    func run() async {
+        if !permissionOK && !gui {
+            log("❌ 缺少「屏幕录制」权限，无法后台截图。")
+            log("   系统设置 › 隐私与安全性 › 屏幕录制 → 勾选运行本程序的终端/应用，然后重新运行。")
+            exit(2)
+        }
+        log("监控启动：每 \(Settings.shared.intervalEffective) 秒后台识别一次「\(opts.windowFilter)」窗口（不会把游戏带到前台）")
+        if !gui { AppNotifications.loadStatusSync() }   // CLI 模式也读取真实授权状态，避免误判「横幅不可用」
+        prewarmOCR()
+        while true {
+            nextDelayOverride = nil
+            if dormant {
+                // 休眠：零截图、零 OCR；轻睡等待「立即检查」唤醒
+                if await sleepInterruptible(2) {
+                    log("💤 休眠中被手动唤醒，执行一轮识别…")
+                    let exitAfter = await tick()
+                    if exitAfter { break }
+                }
+                continue
+            }
+            let exitAfter = await tick()
+            if exitAfter { break }
+            let sleepSec = nextDelayOverride ?? (confirming ? 5 : TimeInterval(effectiveInterval()))
+            await sleepInterruptible(sleepSec)
+        }
+    }
+
+    /// 预热 Vision 中文模型：首次 OCR 冷启动可能 20s+（模型装载），预热后首轮恢复 ~300ms
+    private func prewarmOCR() {
+        DispatchQueue.global(qos: .utility).async {
+            guard let ctx = CGContext(data: nil, width: 64, height: 24, bitsPerComponent: 8, bytesPerRow: 256,
+                                      space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return }
+            ctx.setFillColor(CGColor(gray: 1.0, alpha: 1.0))
+            ctx.fill(CGRect(x: 0, y: 0, width: 64, height: 24))
+            guard let img = ctx.makeImage() else { return }
+            _ = try? recognizeText(img)
+            log("🔥 Vision 中文模型预热完成")
+        }
+    }
+
+    /// 可被「立即检查」打断的睡眠；返回是否被打断
+    /// 用单调时钟算「还差多久到点」，而不是每轮固定减 0.25：
+    /// 后者会因调度开销累积漂移（实测设 30 秒实际 35 秒，设 180 秒实际 213 秒）。
+    @discardableResult
+    private func sleepInterruptible(_ sec: TimeInterval) async -> Bool {
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(Int(sec * 1000)))
+        while true {
+            let now = checkNowFlag.withLock { state -> Bool in
+                let v = state
+                state = false
+                return v
+            }
+            if now { return true }
+            let remaining = ContinuousClock.now.duration(to: deadline)
+            if remaining <= .zero { return false }
+            let slice = min(remaining, .milliseconds(250))
+            try? await Task.sleep(for: slice)
+        }
+    }
+
+    /// ScreenCaptureKit 按窗口抓取（缓存 SCContentFilter，窗口可被完全遮挡，不会被带到前台）
+    /// highRes：确认「是否进入游戏」时提高分辨率（2560px），便于读清登录页的小字
+    private func captureWindow(_ win: GameWindow, highRes: Bool = false) async -> CGImage? {
+        do {
+            if cachedSC?.windowID != win.id {
+                let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
+                guard let scWin = content.windows.first(where: { $0.windowID == win.id }) else {
+                    throw CaptureError.windowNotFound
+                }
+                cachedSC = (win.id, SCContentFilter(desktopIndependentWindow: scWin))
+            }
+            let cfg = SCStreamConfiguration()
+            let maxW: CGFloat = highRes ? 2560 : 1920
+            let maxH: CGFloat = highRes ? 1600 : 1280
+            let scale = min(2.0, maxW / max(win.bounds.width, 1), maxH / max(win.bounds.height, 1))
+            cfg.width = max(2, Int(win.bounds.width * scale))
+            cfg.height = max(2, Int(win.bounds.height * scale))
+            cfg.showsCursor = false
+            cfg.ignoreShadowsSingleWindow = true
+            return try await SCScreenshotManager.captureImage(contentFilter: cachedSC!.filter, configuration: cfg)
+        } catch {
+            cachedSC = nil   // 窗口可能已关闭/变化，下轮重建
+            log("截图失败: \(error.localizedDescription)（请检查屏幕录制权限）")
+            return nil
+        }
+    }
+
+    /// 执行一轮识别；返回 true 表示应退出（--once 模式）
+    func tick() async -> Bool {
+        lastCheckAt = Date()
+        // 屏幕录制权限
+        if !CGPreflightScreenCaptureAccess() {
+            if gui {
+                if !permissionPrompted {
+                    permissionPrompted = true
+                    let testMode = ProcessInfo.processInfo.environment["ZZZ_TEST"] == "1"
+                    log(testMode ? "⏳ 等待「屏幕录制」权限（测试模式，不自动打开系统设置）"
+                                 : "⏳ 等待「屏幕录制」权限：已为你打开系统设置对应面板，勾选「云绝区零排队监控」后本应用会自动重启生效")
+                    if !testMode,
+                       let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+                nextDelayOverride = 3
+                await ui?.update(status: "等待屏幕录制权限…（授权后自动重启）",
+                                 detail: "系统设置 › 隐私与安全性 › 屏幕录制", symbol: "lock.shield")
+                return opts.once
+            }
+            return opts.once
+        }
+        if !permissionOK {
+            permissionOK = true
+            log("✅ 屏幕录制权限已就绪，自动重启以生效…")
+            if gui {
+                relaunchSelf()
+                exit(0)
+            }
+        }
+
+        guard let win = findGameWindow(filter: opts.windowFilter) else {
+            log("未找到匹配「\(opts.windowFilter)」的窗口，稍后重试…（可见窗口：\(windowCandidatesSummary())）")
+            seenQueue = false
+            confirming = false
+            nextDelayOverride = 10
+            await ui?.update(status: "未找到游戏窗口（每 10 秒重试）",
+                             detail: "打开云·绝区零后自动开始；关键字「\(opts.windowFilter)」", symbol: "xmark.circle")
+            return opts.once
+        }
+        let minimized = !win.isOnScreen
+        if minimized {
+            // 最小化时不再放弃：云游戏串流通常仍在后台渲染，SC 可能抓到实时画面；
+            // 若只抓到最后画面（静帧），状态会停留在旧值且不会误报，但也无法感知完成——此时仍建议取消最小化
+            if !minimizedWarned {
+                minimizedWarned = true
+                log("⚠️ 窗口已最小化：仍会尝试识别后台画面（云游戏串流通常在后台继续渲染；若长时间识别不到请取消最小化）")
+                notifyBanner(title: "云绝区零监控",
+                             message: "游戏窗口已最小化——正在尝试后台识别；若长时间无识别结果请取消最小化")
+            }
+            lastGray = nil
+        } else {
+            minimizedWarned = false
+        }
+
+        let t0 = DispatchTime.now()
+        guard let img = await captureWindow(win, highRes: confirming) else {
+            nextDelayOverride = 10
+            await ui?.update(status: "截图失败，重试中", detail: "请检查屏幕录制权限", symbol: "exclamationmark.triangle")
+            return opts.once
+        }
+        let captureMs = msSince(t0)
+        let gray = grayBytes(img)
+
+        let t1 = DispatchTime.now()
+        let ocrResult = try? recognizeText(img)
+        let ocrMs = msSince(t1)
+        let timing = "｜截图 \(captureMs)ms · OCR \(ocrMs)ms" + (confirming ? " · 确认高清" : "")
+        let text = ocrResult?.text ?? ""
+        let state = classify(text)
+        let queueCountRaw: Int? = state == .queueing ? extractQueueCount(items: ocrResult?.observations ?? []) : nil
+        var queueCount = queueCountRaw
+        if !gui, let sim = opts.simulateCount, state == .queueing {
+            queueCount = sim
+            log("🧪 调试：伪造排队人数为 \(sim) 位（仅用于验证临近提醒）")
+        }
+
+        switch state {
+        case .queueing:
+            if let c = queueCount {
+                lastCount = c
+                // 临近提醒：低于阈值并连续两次确认才提醒一次（同一次排队不重复）
+                let th = Settings.shared.nearAlertCount
+                let up = nearAlertUpdate(count: c, threshold: th, lowHits: nearLowHits,
+                                         alreadyNotified: nearNotified,
+                                         enabled: Settings.shared.nearAlertEnabled)
+                nearLowHits = up.hits
+                if up.fire {
+                    nearNotified = true
+                    await MainActor.run {
+                        deliverNotification(title: "云·绝区零 快排到了 ⏳",
+                                            message: "前方仅剩 \(c) 位，准备进游戏吧！")
+                    }
+                    log("⏰ 临近提醒：前方 \(c) 位（阈值：少于 \(th) 位），已发送")
+                }
+                if c >= th + 5 { nearNotified = false; nearLowHits = 0 }   // 人数明显回升 → 允许下次再提醒
+            }
+            seenQueue = true
+            notified = false
+            confirming = false
+            confirmHits = 0
+            dormant = false
+            let actual = effectiveInterval()
+            if actual < Settings.shared.intervalEffective, !fastModeLogged {
+                fastModeLogged = true
+                log("⚡️ 前方少于 \(Settings.shared.fastThreshold) 位，识别间隔自动加快到 \(actual) 秒")
+            } else if actual >= Settings.shared.intervalEffective {
+                fastModeLogged = false
+            }
+            log("🚶 排队中\(queueCount.map { "（前方 \($0) 位）" } ?? "")｜画面: \(preview(text))\(timing)")
+
+        case .launcherHome:
+            if seenQueue && !notified {
+                log("排队弹窗消失，但当前是启动器主页（可能已退出排队/排队失败），重新待命")
+            }
+            seenQueue = false
+            confirming = false
+            confirmHits = 0
+            gameTextHits = 0
+            dormant = false
+            nearNotified = false        // 重新排队时允许再次提醒
+            nearLowHits = 0
+            fastModeLogged = false
+            log("🏠 \(state)\(timing)")
+
+        case .game:
+            if seenQueue && !notified {
+                if !confirming {
+                    confirming = true
+                    confirmHits = 0
+                    gameTextHits = 0
+                    confirmDeadline = Date().addingTimeInterval(180)
+                    log("🔍 首次检测到疑似游戏画面 → 提高识别频率与分辨率（2560px）确认")
+                }
+                // 登录页真实锚点（点击进入游戏/点击登录/切换账号…）比「画面在动」更可靠：
+                // 登录页可能是静态的，只靠动画会一直确认不了。
+                let strongGame = gameStrongKeywords.contains(where: text.contains)
+                gameTextHits = strongGame ? gameTextHits + 1 : 0
+                let animated = isAnimated(img)
+                if animated { confirmHits += 1 }
+                if gameTextHits >= 2 || confirmHits >= 3 {
+                    let extra = lastCount.map { "（最后一次排队：前方 \($0) 位）" } ?? ""
+                    let style = Settings.shared.notifyStyle.description
+                    await MainActor.run {
+                        deliverNotification(title: "云·绝区零 排队成功 🎮",
+                                            message: "已进入游戏，快去登录吧！\(extra)")
+                    }
+                    dormant = true   // 已进游戏：停止一切截图与 OCR，直到手动唤醒或游戏重启
+                    log("🎉 排队成功，已进入游戏！提醒已发送（\(style)，\(strongGame ? "登录页特征" : "画面动画")确认）。")
+                    log("💤 已休眠：游戏运行期间不再截图与 OCR。")
+                    log("   退出游戏 → 看门狗同步关闭本应用；再次排队 → 点「立即检查」唤醒，或重启游戏自动重新监控。")
+                    notified = true
+                    seenQueue = false
+                    confirming = false
+                    confirmHits = 0
+                    gameTextHits = 0
+                    nearNotified = false
+                    nearLowHits = 0
+                    fastModeLogged = false
+                } else if Date() > confirmDeadline {
+                    log("确认超时，回到常规监控")
+                    confirming = false
+                    confirmHits = 0
+                    gameTextHits = 0
+                    seenQueue = false
+                } else {
+                    log("❓ 疑似进入游戏，确认中 登录页特征 \(gameTextHits)/2 · 动画 \(confirmHits)/3\(timing)")
+                }
+            } else {
+                if notified {
+                    dormant = true   // 手动唤醒的那一轮：仍确认在游戏中 → 回到休眠
+                    log("🎮 仍在游戏中 → 保持休眠（不截图/OCR）")
+                } else {
+                    log("🎮 \(state)（持续监控中）\(timing)")
+                }
+            }
+
+        case .unreadable:
+            log("…… \(state)（启动/加载中？）\(timing)")
+            if confirming && Date() > confirmDeadline {
+                log("确认超时，回到常规监控")
+                confirming = false
+                confirmHits = 0
+                gameTextHits = 0
+                seenQueue = false
+            }
+        }
+
+        let sym: String
+        var statusText: String
+        var detailText = currentDetailText()
+        switch state {
+        case .queueing:
+            sym = "hourglass"
+            statusText = "排队中" + (queueCount.map { "（前方 \($0) 位）" } ?? "")
+        case .launcherHome:
+            sym = "desktopcomputer"
+            statusText = "\(state)"
+        case .game:
+            sym = "gamecontroller"
+            if confirming { statusText = "疑似进入游戏，确认中 \(confirmHits)/3" }
+            else if notified { statusText = "游戏中（已通知 ✅）" }
+            else { statusText = "\(state)" }
+        case .unreadable:
+            sym = "questionmark.circle"
+            statusText = "\(state)"
+        }
+        if dormant {
+            statusText = "游戏中（监控已休眠 💤）"
+            detailText = "已停止截图与 OCR · 点「立即检查」唤醒"
+        }
+        await ui?.update(status: statusText, detail: detailText, symbol: sym)
+        lastGray = gray
+        return opts.once
+    }
+
+    private func isAnimated(_ img: CGImage) -> Bool {
+        guard let cur = grayBytes(img) else { return false }
+        guard let prev = lastGray else { return true }
+        return meanAbsDiff(prev, cur) >= 2.0
+    }
+
+    private func preview(_ text: String) -> String {
+        String(text.replacingOccurrences(of: "\n", with: " ").prefix(60))
+    }
+
+    /// 授权后自动重启（TCC 权限对新启动的进程才稳定生效）
+    /// 注意：必须先释放单实例锁再拉新实例，否则新实例会以为「已有实例在跑」而自己退出 → 两个都退掉。
+    private func relaunchSelf() {
+        guard Bundle.main.bundleURL.pathExtension == "app",
+              let exe = Bundle.main.executableURL else { return }
+        releaseSingleInstanceLock()
+        let p = Process()
+        p.executableURL = exe          // 直接 exec，不走 LaunchServices（本项目 LS 有静默失败史）
+        do {
+            try p.run()
+            Thread.sleep(forTimeInterval: 0.5)   // 给新实例抢占锁的时间
+        } catch {
+            log("❌ 自动重启失败: \(error.localizedDescription)（请手动重新打开应用）")
+        }
+    }
+}
+
+// MARK: - 调试工具（离屏快照 / 通知诊断）
+
+/// 把视图离屏渲染成 PNG（不显示窗口、不抢焦点）
+@MainActor
+func snapshotPNG(of view: NSView, to path: String) {
+    guard view.bounds.width > 1, view.bounds.height > 1,
+          let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
+    // 先铺一层不透明背景，避免深色外观的文字画到透明画布上（看起来像空白）
+    if let ctx = NSGraphicsContext(bitmapImageRep: rep) {
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = ctx
+        NSColor.white.setFill()
+        NSRect(origin: .zero, size: view.bounds.size).fill()
+        NSGraphicsContext.restoreGraphicsState()
+    }
+    view.cacheDisplay(in: view.bounds, to: rep)
+    guard let data = rep.representation(using: .png, properties: [:]) else { return }
+    try? data.write(to: URL(fileURLWithPath: path))
+    print("已输出 \(path)（\(Int(view.bounds.width))×\(Int(view.bounds.height))）")
+}
+
+/// 把三个界面离屏渲染成 PNG，用于检查布局/遮挡（不打扰前台）
+@MainActor
+func runUISnapshot(to dir: String) {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    app.appearance = NSAppearance(named: .aqua)   // 统一浅色外观，快照可读
+    AppNotifications.loadStatusSync()             // 读取真实授权状态，截图才有意义
+    try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    SettingsWindow.shared.renderSnapshot(to: dir + "/settings.png")
+    MainWindow.shared.renderSnapshot(to: dir + "/main.png")
+    SuccessAlert.shared.renderSnapshot(to: dir + "/alert.png")
+    BannerAlert.shared.renderSnapshot(to: dir + "/banner.png")
+    print("界面快照完成 → \(dir)")
+}
+
+/// 独立验证提醒效果：不占单实例锁、不启动监控，只按当前设置弹一次提醒后退出
+@MainActor
+func runUITest() {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    AppNotifications.loadStatusSync()
+    print("提醒方式: \(Settings.shared.notifyStyle.description)")
+    print("提示音: \(Settings.shared.soundOn ? "开" : "关") ｜ Glass 音效可用: \(NSSound(named: "Glass") != nil)")
+    print("系统横幅授权: \(AppNotifications.describe(AppNotifications.status))（未授权时会自动兜底）")
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+        deliverNotification(title: "云绝区零监控 · 测试", message: "这就是当前设置的提醒效果 ✅")
+        print("已发出测试提醒，注意屏幕")
+    }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 9) { NSApp.terminate(nil) }
+    app.run()
+}
+
+/// 打印通知授权状态；--ask 会真的请求一次（系统可能弹窗）
+func runNotifyDiag(ask: Bool) {
+    print("=== 通知权限诊断 ===")
+    print("Bundle ID: \(Bundle.main.bundleIdentifier ?? "nil")")
+    print("Bundle 路径: \(Bundle.main.bundlePath)")
+    let center = UNUserNotificationCenter.current()
+    let sem = DispatchSemaphore(value: 0)
+    var st: UNAuthorizationStatus = .notDetermined
+    center.getNotificationSettings { s in
+        st = s.authorizationStatus
+        sem.signal()
+    }
+    if sem.wait(timeout: .now() + 3) == .timedOut { print("⚠️ 读取授权状态超时") }
+    print("当前授权状态: \(AppNotifications.describe(st))（rawValue \(st.rawValue)）")
+    guard ask else {
+        print("提示：加 --ask 可请求一次授权")
+        return
+    }
+    let sem2 = DispatchSemaphore(value: 0)
+    center.requestAuthorization(options: [.alert, .sound]) { granted, error in
+        print("请求结果: granted=\(granted)，error=\(error?.localizedDescription ?? "无")")
+        sem2.signal()
+    }
+    _ = sem2.wait(timeout: .now() + 10)
+    let sem3 = DispatchSemaphore(value: 0)
+    var st2: UNAuthorizationStatus = .notDetermined
+    center.getNotificationSettings { s in st2 = s.authorizationStatus; sem3.signal() }
+    _ = sem3.wait(timeout: .now() + 3)
+    print("请求后状态: \(AppNotifications.describe(st2))（rawValue \(st2.rawValue)）")
+}
+
+// MARK: - 自检
+
+enum SelfTest {
+    /// 自检用的真实排队截图：先看当前目录，再看打包产物附近
+    static func defaultTestImage() -> String? {
+        let candidates = [
+            FileManager.default.currentDirectoryPath + "/tests/queue_screen.png",
+            (Bundle.main.bundleURL.deletingLastPathComponent().path) + "/tests/queue_screen.png",
+        ]
+        return candidates.first { FileManager.default.fileExists(atPath: $0) }
+    }
+
+    static func run(opts: Options) async {
+        print("=== 云·绝区零 排队监控 · 自检 ===")
+        var ok = true
+
+        print("\n[1/7] 系统环境")
+        print("  macOS \(ProcessInfo.processInfo.operatingSystemVersionString)")
+
+        print("\n[2/7] 屏幕录制权限")
+        if CGPreflightScreenCaptureAccess() {
+            print("  ✅ 已授予（后台截图可用）")
+        } else {
+            print("  ❌ 未授予 → 系统设置 › 隐私与安全性 › 屏幕录制，勾选运行本程序的终端/应用后重跑")
+            ok = false
+        }
+
+        print("\n[3/7] 状态分类器 + 几何人数提取（单元测试）")
+        let cases: [(String, ScreenState, String)] = [
+            ("排队中… 云服务器资源紧张，进入游戏后将使用免费时长。前方排队人数 341 位 预计等待时间 >90 分钟 退出排队",
+             .queueing, "排队弹窗"),
+            ("排队中⋯ 前方排队人数① ◆ 预计等待时间① >90分钟", .queueing, "排队弹窗（无数字也不误判）"),
+            ("全端支持·畅享PC画质 购买典藏计划 开通畅玩卡 不限时长 秒速开玩 免费时长 517 分钟 开始游戏",
+             .launcherHome, "启动器主页"),
+            ("点击进入游戏 适龄提示 16+ CADPA 点击登录 切换账号 CNPRODWin3.0.0_R17093596",
+             .game, "游戏登录页（真实锚点）"),
+            ("全端支持 开始游戏 畅玩卡 点击进入游戏 适龄提示",
+             .game, "登录页与启动器词共存 → 判游戏"),
+            ("点击进入 适龄提示：适合16周岁以上玩家 使用当前账号登入", .game, "游戏登录界面"),
+            ("", .unreadable, "空白/加载中"),
+        ]
+        for (text, expected, name) in cases {
+            let got = classify(text)
+            let pass = got == expected
+            ok = ok && pass
+            print("  \(pass ? "✅" : "❌") \(name) → \(got)")
+        }
+
+        print("  —— 几何人数提取（与 OCR 读取顺序无关）——")
+        func mk(_ text: String, _ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat) -> OCRItem {
+            OCRItem(text: text, box: CGRect(x: x, y: y, width: w, height: h))   // 原点左下
+        }
+        let row: CGFloat = 0.42, rh: CGFloat = 0.016
+        let geoCases: [(String, [OCRItem], Int?)] = [
+            ("同行右侧数值（正常布局）", [
+                mk("✦ 前方排队人数 ⓘ", 0.36, row, 0.2, rh),
+                mk("预计等待时间 ⓘ >90分钟", 0.36, 0.47, 0.22, rh),
+                mk("259位", 0.60, row, 0.06, rh),
+            ], 259),
+            ("同行右侧数值（逆序排列，模拟 OCR 乱序）", [
+                mk("259位", 0.60, row, 0.06, rh),
+                mk("预计等待时间 ⓘ >90分钟", 0.36, 0.47, 0.22, rh),
+                mk("✦ 前方排队人数 ⓘ", 0.36, row, 0.2, rh),
+            ], 259),
+            ("图标噪声同行（ⓘ/① 不干扰）", [
+                mk("✦ 前方排队人数 ⓘ", 0.36, row, 0.2, rh),
+                mk("①", 0.56, row, 0.012, rh),
+                mk("259位", 0.60, row, 0.06, rh),
+            ], 259),
+            ("标签数值连读", [
+                mk("✦ 前方排队人数 ⓘ 259位", 0.36, row, 0.32, rh),
+            ], 259),
+            ("无数值 → 不编造", [
+                mk("✦ 前方排队人数 ⓘ", 0.36, row, 0.2, rh),
+                mk("预计等待时间 ⓘ >90分钟", 0.36, 0.47, 0.22, rh),
+            ], nil),
+            ("无标签 → nil", [
+                mk("开始游戏", 0.4, 0.5, 0.1, rh),
+                mk("259位", 0.6, 0.5, 0.06, rh),
+            ], nil),
+        ]
+        for (name, items, want) in geoCases {
+            let got = extractQueueCount(items: items)
+            let pass = got == want
+            ok = ok && pass
+            print("  \(pass ? "✅" : "❌") 几何提取·\(name) → \(got.map { "前方 \($0) 位" } ?? "nil")")
+        }
+
+        print("  —— 临近提醒判定（少于阈值只提醒一次）——")
+        let nearCases: [(count: Int, threshold: Int, notified: Bool, enabled: Bool, want: Bool)] = [
+            (4, 5, false, true, true),    // 4 < 5 → 提醒
+            (5, 5, false, true, false),   // 等于阈值不提醒
+            (0, 5, false, true, true),    // 0 位也提醒
+            (4, 5, true, true, false),    // 已提醒过 → 不重复
+            (4, 5, false, false, false),  // 关闭 → 不提醒
+        ]
+        for c in nearCases {
+            let got = shouldNearAlert(count: c.count, threshold: c.threshold,
+                                      alreadyNotified: c.notified, enabled: c.enabled)
+            let pass = got == c.want
+            ok = ok && pass
+            print("  \(pass ? "✅" : "❌") 临近提醒·\(c.count) 位/阈值 \(c.threshold)"
+                  + "\(c.notified ? "·已提醒" : "")\(c.enabled ? "" : "·已关闭") → \(got)")
+        }
+
+        print("  —— 临近提醒·连续两次确认（防 OCR 单帧误读）——")
+        let hitCases: [(count: Int, threshold: Int, hits: Int, notified: Bool,
+                        enabled: Bool, wantHits: Int, wantFire: Bool)] = [
+            (4, 5, 0, false, true, 1, false),   // 第 1 次低值 → 只累计
+            (4, 5, 1, false, true, 2, true),    // 连续第 2 次 → 触发
+            (5, 5, 2, false, true, 0, false),   // 回到阈值 → 计数清零
+            (4, 5, 1, true, true, 2, false),    // 已提醒过 → 不重复
+            (4, 5, 1, false, false, 2, false),  // 已关闭 → 不提醒
+            (3, 5, 1, false, true, 2, true),    // 3 位，连续第 2 次 → 触发
+        ]
+        for c in hitCases {
+            let r = nearAlertUpdate(count: c.count, threshold: c.threshold, lowHits: c.hits,
+                                    alreadyNotified: c.notified, enabled: c.enabled)
+            let pass = r.hits == c.wantHits && r.fire == c.wantFire
+            ok = ok && pass
+            print("  \(pass ? "✅" : "❌") 连续确认·\(c.count) 位/已累计 \(c.hits) → 累计 \(r.hits)、触发 \(r.fire)")
+        }
+
+        print("  —— 人数少时自动加速（阈值/间隔可设置）——")
+        let accelCases: [(base: Int, threshold: Int, fast: Int, count: Int?, enabled: Bool, want: Int)] = [
+            (180, 10, 30, 9, true, 30),    // 少于 10 位 → 30 秒
+            (180, 10, 30, 10, true, 180),  // 等于阈值不加速
+            (180, 10, 30, 9, false, 180),  // 关闭 → 不加速
+            (180, 10, 30, nil, true, 180), // 人数未知 → 不加速
+            (20, 10, 30, 3, true, 20),     // 基础间隔本来更快 → 不拖慢
+        ]
+        for c in accelCases {
+            let got = acceleratedInterval(base: c.base, fastThreshold: c.threshold,
+                                          fastInterval: c.fast, enabled: c.enabled, count: c.count)
+            let pass = got == c.want
+            ok = ok && pass
+            print("  \(pass ? "✅" : "❌") 加速·基准 \(c.base)s / 少于 \(c.threshold) 位 → \(got)s"
+                  + (c.enabled ? "" : "（已关闭）") + (c.count == nil ? "（人数未知）" : ""))
+        }
+
+        print("\n[4/7] OCR 通路（真实排队截图）")
+        let imgPath = opts.testImage ?? SelfTest.defaultTestImage()
+        if let path = imgPath, let img = loadCGImage(path) {
+            let ocr = try? recognizeText(img)
+            let text = ocr?.text ?? ""
+            let state = classify(text)
+            let count = state == .queueing ? extractQueueCount(items: ocr?.observations ?? []) : nil
+            print("  图片: \(path)")
+            print("  完整识别文本:")
+            for line in text.split(separator: "\n") { print("    | \(line)") }
+            if case .queueing = state {
+                print("  ✅ 正确识别为排队中 → \(state)\(count.map { "（前方 \($0) 位）" } ?? "")")
+            } else {
+                print("  ❌ 未识别为排队中（得到: \(state)）")
+                ok = false
+            }
+        } else {
+            print("  ⚠️ 找不到测试图（跳过；可用 --test-image 指定路径）")
+        }
+
+        print("\n[5/7] 目标窗口定位")
+        if let w = findGameWindow(filter: opts.windowFilter) {
+            print("  ✅ 命中: 「\(w.title)」 owner=\(w.owner) id=\(w.id) 在屏=\(w.isOnScreen) frame=\(Int(w.bounds.width))×\(Int(w.bounds.height))")
+        } else {
+            print("  ⚠️ 未找到匹配「\(opts.windowFilter)」的窗口（游戏没开就正常）。可见窗口: \(windowCandidatesSummary())")
+        }
+
+        print("\n[6/7] 系统通知通道")
+        var notifyStatus: UNAuthorizationStatus = .notDetermined
+        let sem = DispatchSemaphore(value: 0)
+        UNUserNotificationCenter.current().getNotificationSettings { s in
+            notifyStatus = s.authorizationStatus
+            sem.signal()
+        }
+        _ = sem.wait(timeout: .now() + 3)
+        switch notifyStatus {
+        case .authorized, .provisional:
+            print("  ✅ 应用通知权限：\(AppNotifications.describe(notifyStatus))（横幅可用）")
+        case .denied:
+            print("  ⚠️ 应用通知权限：已拒绝 → 横幅不可用；应用会自动改用弹窗提醒")
+            print("     系统设置 › 通知 ›「云绝区零排队监控」→ 允许通知")
+        case .notDetermined:
+            print("  ➖ 应用通知权限：尚未询问（GUI 启动时会请求一次）")
+        default:
+            print("  ⚠️ 应用通知权限：\(AppNotifications.describe(notifyStatus))")
+        }
+        if opts.testNotify {
+            let sent = sendNotification(title: "云绝区零监控 · 自检", message: "看到这条通知说明通知通道正常 ✅")
+            print(sent ? "  ✅ 测试通知已发送（注意屏幕右上角）" : "  ❌ 发送失败")
+            ok = ok && sent
+        } else {
+            print("  ➖ 跳过发送测试通知（加 --test-notify）")
+        }
+
+        print("\n[7/7] 设置与联动")
+        let nameCases: [(String, String?, String, Bool)] = [
+            ("云·绝区零", "com.mihoyo.cloudzzz", "云·绝区零", true),
+            ("云绝区零排队监控", appBundleID, "zzz-monitor", false),
+            ("Google Chrome", "com.google.Chrome", "Google Chrome", false),
+            ("绝区零", "com.miHoYo.ZZZ", "绝区零", false),
+        ]
+        for (name, bid, exec, want) in nameCases {
+            let got = isGameAppName(name, bundleID: bid, executableName: exec)
+            let pass = got == want
+            ok = ok && pass
+            print("  \(pass ? "✅" : "❌") 联动匹配「\(name)」 → \(got)")
+        }
+        print("  \(GameFollow.isInstalled ? "✅" : "➖") 看门狗 LaunchAgent: \(GameFollow.isInstalled ? "已安装" : "未安装（设置中可开启跟随游戏）")")
+        print("  当前设置: 间隔 \(Settings.shared.intervalEffective) 秒 · 提醒方式 \(Settings.shared.notifyStyle.description) · 提示音 \(Settings.shared.soundOn ? "开" : "关")")
+        print("  临近提醒: \(Settings.shared.nearAlertEnabled ? "开（少于 \(Settings.shared.nearAlertCount) 位时提醒）" : "关")")
+        print("  电源策略: \(Settings.shared.keepAwake ? "监控期间防止空闲休眠" : "允许空闲休眠")")
+        print("  加速识别: \(Settings.shared.fastEnabled ? "开（少于 \(Settings.shared.fastThreshold) 位时每 \(Settings.shared.fastInterval) 秒）" : "关")")
+
+        print("\n自检结果: \(ok ? "通过 ✅" : "存在问题 ❌")")
+        exit(ok ? 0 : 2)
+    }
+}
+
+func loadCGImage(_ path: String) -> CGImage? {
+    guard let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil) else { return nil }
+    return CGImageSourceCreateImageAtIndex(src, 0, nil)
+}
+
+// MARK: - 入口
+
+struct Options {
+    var interval: TimeInterval = 60
+    var windowFilter = "绝区零"
+    var testImage: String? = nil
+    var selfTest = false
+    var testNotify = false
+    var once = false
+    var watchdog = false
+    var intervalSet = false
+    var captureImage: String? = nil
+    var diagNotify = false
+    var askNotify = false
+    var uiSnapshot: String? = nil
+    var uiTest = false
+    var simulateCount: Int? = nil   // 仅调试：伪造排队人数，用于验证临近提醒/加速（仅 CLI 生效）
+
+    static func parse(_ args: [String]) -> Options {
+        var o = Options()
+        var i = 1
+        while i < args.count {
+            switch args[i] {
+            case "-i", "--interval": i += 1; if i < args.count, let v = Double(args[i]) { o.interval = max(5, v); o.intervalSet = true }
+            case "-w", "--window":   i += 1; if i < args.count { o.windowFilter = args[i] }
+            case "--test-image":     i += 1; if i < args.count { o.testImage = args[i] }
+            case "--capture-image":  i += 1; if i < args.count { o.captureImage = args[i] }
+            case "--ui-snapshot":    i += 1; if i < args.count { o.uiSnapshot = args[i] }
+            case "--simulate-count": i += 1; if i < args.count, let v = Int(args[i]) { o.simulateCount = v }
+            case "--diag-notify": o.diagNotify = true
+            case "--ask":         o.askNotify = true
+            case "--ui-test":     o.uiTest = true
+            case "--self-test":  o.selfTest = true
+            case "--test-notify": o.testNotify = true
+            case "--once":       o.once = true
+            case "--watchdog":   o.watchdog = true
+            case "-h", "--help": printHelp(); exit(0)
+            default: print("未知参数: \(args[i])（--help 查看用法）"); exit(64)
+            }
+            i += 1
+        }
+        return o
+    }
+}
+
+func printHelp() {
+    print("""
+    云·绝区零 排队监控 —— 后台识别排队状态，进入游戏时系统提醒
+
+    直接运行（无参数）= 菜单栏应用：状态图标 / 设置（提醒方式·提示音·间隔·跟随游戏）/ 立即检查 / 测试提醒
+    日志文件：~/Library/Logs/云绝区零排队监控.log
+
+    用法: zzz-monitor [选项]
+      -i, --interval <秒>    轮询间隔（默认取设置值 60）
+      -w, --window <关键字>  窗口标题/进程名匹配关键字（默认 绝区零）
+      --once                 检查一次后退出（无界面）
+      --self-test            运行自检（无界面）
+      --test-image <路径>    对指定图片执行 OCR+分类（配合 --self-test）
+      --capture-image <路径> 用监控同款截图路径保存一张窗口截图（调试用）
+      --test-notify          自检时发送一条测试提醒
+      --diag-notify [--ask]  打印通知授权状态（--ask 会请求一次授权）
+      --ui-test              独立弹一次真实提醒（不影响正在运行的监控）
+      --simulate-count N     仅调试：伪造排队人数（CLI + --once，用于验证临近提醒）
+      --ui-snapshot <目录>   把设置/主界面/弹窗离屏渲染成 PNG（检查布局，不弹窗）
+      --watchdog             看门狗模式（LaunchAgent 内部使用，勿手动运行）
+      -h, --help             帮助
+    """)
+}
+
+@main
+struct App {
+    static func main() async {
+        let opts = Options.parse(CommandLine.arguments)
+        if opts.intervalSet { Settings.shared.sessionInterval = Int(opts.interval) }
+        if opts.diagNotify {
+            runNotifyDiag(ask: opts.askNotify)
+            return
+        }
+        if opts.uiTest {
+            await runUITest()
+            return
+        }
+        if let dir = opts.uiSnapshot {
+            await runUISnapshot(to: dir)
+            return
+        }
+        if let path = opts.captureImage {
+            // 调试：用与监控完全相同的截图路径存一张窗口截图
+            guard CGPreflightScreenCaptureAccess() else { log("❌ 需要屏幕录制权限"); exit(2) }
+            guard let win = findGameWindow(filter: opts.windowFilter) else {
+                log("未找到窗口：\(windowCandidatesSummary())"); exit(3)
+            }
+            guard let img = try? await captureWindowCore(win) else { log("截图失败"); exit(4) }
+            let rep = NSBitmapImageRep(cgImage: img)
+            if let data = rep.representation(using: .png, properties: [:]) {
+                try? data.write(to: URL(fileURLWithPath: path))
+                log("已保存窗口截图 → \(path)（\(img.width)×\(img.height)）")
+            }
+            if let ocr = try? recognizeText(img) {
+                let state = classify(ocr.text)
+                let count = state == .queueing ? extractQueueCount(items: ocr.observations) : nil
+                log("识别结果: \(state)\(count.map { "（前方 \($0) 位）" } ?? "")")
+                log("完整 OCR 文本:\n\(ocr.text)")
+            }
+            return
+        }
+        if opts.watchdog {
+            runWatchdog()   // 常驻，不返回
+        }
+        if opts.selfTest || opts.once {
+            if opts.selfTest { await SelfTest.run(opts: opts) }
+            await Monitor(opts: opts).run()
+            return
+        }
+        await GUIApp.run(opts: opts)
+    }
+}

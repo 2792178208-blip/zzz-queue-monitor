@@ -1,0 +1,14 @@
+# 构建产物
+build/
+dist/
+
+# 本地备份与日志
+backup/
+logs/
+*.log
+
+# 本机 Bundle ID（避免把个人命名空间带进仓库）
+.bundleid
+
+# macOS
+.DS_Store
