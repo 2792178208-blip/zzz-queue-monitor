@@ -235,7 +235,11 @@ func findGameWindow(filter: String) -> GameWindow? {
         let owner = w[kCGWindowOwnerName as String] as? String ?? ""
         let title = w[kCGWindowName as String] as? String ?? ""
         if owner.contains("排队监控") || title.contains("排队监控") { continue }   // 双保险
-        guard title.contains(filter) || owner.contains(filter) else { continue }
+        let primaryMatch = title.contains(filter) || owner.contains(filter)
+        // 兜底：客户端更新后窗口名可能变英文，但进程仍是 com.miHoYo.cloudgames.Nap
+        let pid = pid_t((w[kCGWindowOwnerPID as String] as? Int) ?? 0)
+        let fallbackMatch = (filter == "绝区零") && isCloudGameProcess(pid)
+        guard primaryMatch || fallbackMatch else { continue }
         let num = (w[kCGWindowNumber as String] as? Int) ?? 0
         let d = w[kCGWindowBounds as String] as? [String: Any] ?? [:]
         func v(_ k: String) -> CGFloat { CGFloat((d[k] as? NSNumber)?.doubleValue ?? 0) }
@@ -805,7 +809,18 @@ enum GameFollow {
 
     /// 只在「未安装 / 指向的可执行文件变了 / 服务未加载」时重装。
     /// 避免每次监控启动都 bootout+bootstrap 一次看门狗（会短暂杀掉父进程，极端情况下连带杀掉自己）。
+    /// 从 DMG/隔离位置直接运行时不要安装看门狗：路径随后会消失，留下无效 LaunchAgent。
+    static func isRunningFromReadOnlyLocation() -> Bool {
+        let p = Bundle.main.bundlePath
+        return p.hasPrefix("/Volumes/") || p.contains("/AppTranslocation/")
+    }
+
     static func installIfNeeded() {
+        guard !isRunningFromReadOnlyLocation() else {
+            log(t("⚠️ 正在从 DMG/只读位置运行，暂不安装联动看门狗；请先把应用拖入「应用程序」",
+                  "⚠️ Running from a DMG/read-only location; watchdog not installed. Move the app to Applications first."))
+            return
+        }
         let executable = Bundle.main.executableURL?.path
             ?? "/Applications/云绝区零排队监控.app/Contents/MacOS/zzz-monitor"
         let loaded = launchctl(["print", "gui/\(getuid())/\(label)"])
@@ -820,6 +835,11 @@ enum GameFollow {
     }
 
     static func install() {
+        guard !isRunningFromReadOnlyLocation() else {
+            log(t("⚠️ 正在从 DMG/只读位置运行，无法启用联动；请先把应用拖入「应用程序」",
+                  "⚠️ Running from a DMG/read-only location; cannot enable follow-the-game. Move the app to Applications first."))
+            return
+        }
         let executable = Bundle.main.executableURL?.path
             ?? "/Applications/云绝区零排队监控.app/Contents/MacOS/zzz-monitor"
         let plist: [String: Any] = [
@@ -844,11 +864,39 @@ enum GameFollow {
     }
 }
 
-/// 判断运行中的应用是否是「云·绝区零」（排除监控自身；原生端「绝区零」不算）
+/// 判断运行中的应用是否是「云·绝区零」（排除监控自身；原生端「绝区零」不算）。
+/// 客户端更新可能改显示名/版本后缀，所以按「中文云名 / 云游戏包名 / 英文云名 / CloudGame 可执行文件」多重识别。
 func isGameAppName(_ name: String, bundleID: String?, executableName: String) -> Bool {
     if bundleID == appBundleID { return false }
-    if executableName.contains("云·绝区零") { return true }
-    return name.contains("云") && name.contains("绝区零")
+    let n = name.lowercased()
+    let exe = executableName.lowercased()
+    let bid = (bundleID ?? "").lowercased()
+
+    // 1) 中文名必须带「云」，否则原生《绝区零》也会被当成云游戏
+    if name.contains("云") && (name.contains("绝区零") || name.contains("絕區零")) { return true }
+
+    // 2) 云游戏包名：com.miHoYo.cloudgames.Nap（Nap 为绝区零项目代号）
+    if bid.contains("cloudgames") && (bid.contains("nap") || bid.contains("zzz") || bid.contains("zenless")) { return true }
+    if bid.contains("zzzcloud") { return true }
+
+    // 3) 英文云客户端名（原生端没有 Cloud；原生端「绝区零」仍不匹配）
+    if n.contains("zenless") && n.contains("cloud") { return true }
+
+    // 4) 可执行文件名为 CloudGame 时，要求同时具备米哈游包名或云字样，避免误伤同名程序
+    if exe == "cloudgame" && (bid.contains("mihoyo") || bid.contains("hoyoverse")
+                              || name.contains("云")) { return true }
+
+    return false
+}
+
+/// 窗口标题/应用名被改掉时的兜底：按进程身份认出云游戏客户端
+func isCloudGameProcess(_ pid: pid_t) -> Bool {
+    guard pid > 0, let app = NSRunningApplication(processIdentifier: pid) else { return false }
+    let exe = (app.executableURL?.lastPathComponent ?? "").lowercased()
+    let bid = (app.bundleIdentifier ?? "").lowercased()
+    if bid.contains("cloudgames") { return true }
+    if exe == "cloudgame" && (bid.contains("mihoyo") || bid.contains("hoyoverse")) { return true }
+    return false
 }
 
 /// ScreenCaptureKit：按窗口抓取内容（窗口可以被完全遮挡，不会被带到前台）
@@ -1865,6 +1913,36 @@ enum GUIApp {
     }
 }
 
+// MARK: - 超时保护
+
+/// 给可能永久挂起的异步调用（尤其是 SCScreenshotManager）套一层超时。
+/// 到点就先返回 nil 让主循环继续，被取消的那次调用即使稍后返回也不会影响状态。
+func withTimeout<T>(seconds: Double, operation: @escaping () async -> T?) async -> T? {
+    await withTaskGroup(of: T?.self) { group in
+        group.addTask { await operation() }
+        group.addTask {
+            try? await Task.sleep(for: .seconds(seconds))
+            return nil
+        }
+        let result = await group.next() ?? nil
+        group.cancelAll()
+        return result
+    }
+}
+
+/// OCR 也加超时：Vision 在极端情况下可能长时间不返回，阻塞整轮识别。
+func recognizeTextWithTimeout(_ img: CGImage, seconds: Double = 20)
+    -> (text: String, observations: [OCRItem])? {
+    let sem = DispatchSemaphore(value: 0)
+    var out: (text: String, observations: [OCRItem])?
+    DispatchQueue.global(qos: .userInitiated).async {
+        out = try? recognizeText(img)
+        sem.signal()
+    }
+    if sem.wait(timeout: .now() + seconds) == .success { return out }
+    return nil
+}
+
 // MARK: - 监控主循环
 
 final class Monitor {
@@ -1892,6 +1970,7 @@ final class Monitor {
     private var nearNotified = false          // 本次排队是否已发过「临近提醒」
     private var nearLowHits = 0               // 连续读到「低于阈值」的次数（防 OCR 单帧误读）
     private var gameTextHits = 0              // 确认阶段连续读到「登录页强特征」的次数
+    private var noQueueGameHits = 0           // 无排队记录却持续识别到游戏画面（更新/重启后已在游戏中）
     private var fastModeLogged = false        // 是否已记录「临近加速」
     private(set) var lastCheckAt: Date?       // 最近一轮检查时间（界面展示用）
 
@@ -2075,21 +2154,28 @@ final class Monitor {
         }
 
         let t0 = DispatchTime.now()
-        guard let img = await captureWindow(win, highRes: confirming) else {
+        let captureTimeout: Double = confirming ? 15 : 12
+        let captured = await withTimeout(seconds: captureTimeout) {
+            await self.captureWindow(win, highRes: self.confirming)
+        }
+        guard let img = captured else {
+            cachedSC = nil                 // 卡住的那次可能已失效，下轮重建过滤器
+            log(t("⚠️ 截图超时/失败（SCK 可能卡住）→ 已跳过本轮并重置捕获", "⚠️ Capture timed out/failed (SCK may be stuck) → skipped this round and reset capture"))
             nextDelayOverride = 10
-            await ui?.update(status: t("截图失败，重试中", "Capture failed, retrying"),
-                             detail: t("请检查屏幕录制权限", "Check Screen Recording permission"), symbol: "exclamationmark.triangle")
+            await ui?.update(status: t("截图超时/失败，重试中", "Capture timed out or failed, retrying"),
+                             detail: t("已自动跳过本轮，稍后重试", "Skipped this round, will retry"), symbol: "exclamationmark.triangle")
             return opts.once
         }
         let captureMs = msSince(t0)
         let gray = grayBytes(img)
 
         let t1 = DispatchTime.now()
-        let ocrResult = try? recognizeText(img)
+        let ocrResult = recognizeTextWithTimeout(img)
         let ocrMs = msSince(t1)
         let timing = "｜截图 \(captureMs)ms · OCR \(ocrMs)ms" + (confirming ? " · 确认高清" : "")
         let text = ocrResult?.text ?? ""
         let state = classify(text)
+        let strongGame = state == .game && gameStrongKeywords.contains(where: text.contains)
         let queueCountRaw: Int? = state == .queueing ? extractQueueCount(items: ocrResult?.observations ?? []) : nil
         var queueCount = queueCountRaw
         if !gui, let sim = opts.simulateCount, state == .queueing {
@@ -2123,6 +2209,7 @@ final class Monitor {
             notified = false
             confirming = false
             confirmHits = 0
+            noQueueGameHits = 0
             dormant = false
             let actual = effectiveInterval()
             if actual < Settings.shared.intervalEffective, !fastModeLogged {
@@ -2144,6 +2231,7 @@ final class Monitor {
             confirming = false
             confirmHits = 0
             gameTextHits = 0
+            noQueueGameHits = 0
             dormant = false
             nearNotified = false        // 重新排队时允许再次提醒
             nearLowHits = 0
@@ -2162,7 +2250,6 @@ final class Monitor {
                 }
                 // 登录页真实锚点（点击进入游戏/点击登录/切换账号…）比「画面在动」更可靠：
                 // 登录页可能是静态的，只靠动画会一直确认不了。
-                let strongGame = gameStrongKeywords.contains(where: text.contains)
                 gameTextHits = strongGame ? gameTextHits + 1 : 0
                 let animated = isAnimated(img)
                 if animated { confirmHits += 1 }
@@ -2201,12 +2288,25 @@ final class Monitor {
                 if notified {
                     dormant = true   // 手动唤醒的那一轮：仍确认在游戏中 → 回到休眠
                     log(t("🎮 仍在游戏中 → 保持休眠（不截图/OCR）", "🎮 Still in game → staying dormant (no capture/OCR)"))
+                } else if !seenQueue && strongGame {
+                    // 游戏更新/电脑重启后，监控可能是在「已经进入游戏」的状态下被拉起：
+                    // 连续两次登录页特征就判定已在游戏中，直接休眠，避免每 3 分钟空跑一次 OCR。
+                    noQueueGameHits += 1
+                    if noQueueGameHits >= 2 {
+                        dormant = true
+                        log(t("🎮 已在游戏中（无排队记录）→ 休眠，不再截图/OCR", "🎮 Already in game (no queue seen) → dormant, no capture/OCR"))
+                        log(t("   点「立即检查」可唤醒重新监控。", "   Click Check now to wake it up again."))
+                    } else {
+                        log(t("🎮 疑似已在游戏中，再确认一次…\(timing)", "🎮 Looks like we are already in game — confirming once more…\(timing)"))
+                    }
                 } else {
+                    noQueueGameHits = 0
                     log("🎮 \(state) " + t("（持续监控中）", "(monitoring)") + "\(timing)")
                 }
             }
 
         case .unreadable:
+            noQueueGameHits = 0
             log("…… \(state) " + t("（启动/加载中？）", "(starting/loading?)") + "\(timing)")
             if confirming && Date() > confirmDeadline {
                 log(t("确认超时，回到常规监控", "Confirmation timed out; back to normal monitoring"))
@@ -2551,9 +2651,14 @@ enum SelfTest {
         print("\n[7/7] 设置与联动")
         let nameCases: [(String, String?, String, Bool)] = [
             ("云·绝区零", "com.mihoyo.cloudzzz", "云·绝区零", true),
+            ("云·绝区零 2.0", "com.miHoYo.cloudgames.Nap", "CloudGame", true),   // 版本后缀
+            ("CloudGame", "com.miHoYo.cloudgames.Nap", "CloudGame", true),        // 显示名变了
+            ("Zenless Zone Zero Cloud", "com.miHoYo.cloudgames.ZZZ", "CloudGame", true), // 英文名
             ("云绝区零排队监控", appBundleID, "zzz-monitor", false),
             ("Google Chrome", "com.google.Chrome", "Google Chrome", false),
-            ("绝区零", "com.miHoYo.ZZZ", "绝区零", false),
+            ("绝区零", "com.miHoYo.ZZZ", "绝区零", false),                        // 原生端不算
+            ("原神", "com.miHoYo.GenshinImpact", "Genshin Impact", false),        // 不误伤其他米游
+            ("CloudGame", "com.example.CloudGame", "CloudGame", false),           // 同名但非米哈游
         ]
         for (name, bid, exec, want) in nameCases {
             let got = isGameAppName(name, bundleID: bid, executableName: exec)

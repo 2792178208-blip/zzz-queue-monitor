@@ -135,6 +135,9 @@ The app is single-instance: if it's already running, opening it again just bring
 **Does it work when the window is minimized?**
 It keeps trying to capture the background surface (cloud games usually keep rendering), but macOS may stop rendering a minimized window. If you get nothing for a while, un-minimize it.
 
+**Will a game or system update break the follow/recognition?**
+The watchdog does not rely on a fixed path: it matches the Chinese cloud name, the cloud bundle ID (`com.miHoYo.cloudgames.*`), the `CloudGame` executable, or the English cloud name — so renames and version bumps still match. If the window title changes to English, it also falls back to the process identity. Screen Recording / Notification permissions survive app updates thanks to stable signing; if a major OS update resets them, the app prompts and restarts automatically.
+
 **A game update broke recognition?**
 Edit `queueKeywords / gameStrongKeywords / launcherKeywords` at the top of `zzz_monitor.swift`. Run `--capture-image` first to see the actual OCR text, then adjust. The self-test's real-screenshot regression will remind you if it breaks.
 
