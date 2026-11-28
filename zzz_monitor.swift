@@ -72,6 +72,16 @@ func networkPrompt(in text: String) -> String? {
     networkKeywords.first { text.contains($0) }
 }
 
+/// 排队页面消失判定（纯函数，可单测）：
+/// 第一次看到非排队画面 → 2 秒后再确认；仍然非排队 → 立即弹窗。
+/// 这样既不会因单帧闪烁误报，也不会死等游戏画面。
+func queueGoneDecision(seenQueue: Bool, notified: Bool, state: ScreenState,
+                       since: Date?, now: Date) -> (start: Bool, fire: Bool) {
+    guard seenQueue, !notified, state != .queueing else { return (false, false) }
+    guard let s = since else { return (true, false) }
+    return (false, now.timeIntervalSince(s) >= 1.0)
+}
+
 enum ScreenState: Equatable, CustomStringConvertible {
     case queueing        // 排队中
     case launcherHome    // 启动器主页
@@ -1996,6 +2006,7 @@ final class Monitor {
     private var noQueueGameHits = 0           // 无排队记录却持续识别到游戏画面（更新/重启后已在游戏中）
     private var postQueueDeadline: Date?      // 排队弹窗消失后的观察期（防止瞬时启动器页清掉排队状态）
     private var networkNotified = false       // 本次排队是否已提示过网络异常
+    private var queueGoneSince: Date?         // 首次看到“排队页面消失”的时间（2 秒复检）
     private var fastModeLogged = false        // 是否已记录「临近加速」
     private(set) var lastCheckAt: Date?       // 最近一轮检查时间（界面展示用）
 
@@ -2201,8 +2212,29 @@ final class Monitor {
         let text = ocrResult?.text ?? ""
         let state = classify(text)
         let strongGame = state == .game && gameStrongKeywords.contains(where: text.contains)
-        // 排队期间/排队刚结束时出现网络提示 → 立刻弹一次（不影响后续继续监控）
-        if seenQueue, !networkNotified, let hit = networkPrompt(in: text) {
+        // 通用触发：只要排队页面消失（变成登录页/启动器/网络提示/黑屏都算），2 秒复检后立即弹窗。
+        let gone = queueGoneDecision(seenQueue: seenQueue, notified: notified, state: state,
+                                     since: queueGoneSince, now: Date())
+        if state == .queueing {
+            queueGoneSince = nil
+        } else if gone.start {
+            queueGoneSince = Date()
+            nextDelayOverride = 2
+            log(t("👀 排队页面消失，2 秒后复检…", "👀 Queue screen is gone — rechecking in 2s…"))
+        } else if gone.fire {
+            notified = true
+            queueGoneSince = nil
+            let tail = lastCount.map { t("（最后：前方 \($0) 位）", " (last seen: \($0) ahead)") } ?? ""
+            let title = strongGame ? t("云·绝区零 排队结束 🎮", "ZZZ Cloud · Queue finished 🎮")
+                                   : t("云·绝区零 排队界面已变化 ⚠️", "ZZZ Cloud · Queue screen changed ⚠️")
+            let msg = strongGame ? t("排队界面已消失，正在进入游戏。", "The queue screen is gone — entering the game.")
+                                 : t("排队界面已消失，请查看游戏窗口。", "The queue screen is gone — please check the game window.")
+            await MainActor.run { deliverNotification(title: title, message: msg + tail) }
+            log(t("🔔 排队页面已变化，已弹窗提醒", "🔔 Queue screen changed — alert sent"))
+        }
+
+        // 排队页仍在时的网络提示（早于页面消失的报错，单独提示一次）
+        if state == .queueing, seenQueue, !networkNotified, let hit = networkPrompt(in: text) {
             networkNotified = true
             await MainActor.run {
                 deliverNotification(title: t("云·绝区零 网络提示 ⚠️", "ZZZ Cloud · Network alert ⚠️"),
@@ -2326,6 +2358,7 @@ final class Monitor {
                     notified = true
                     seenQueue = false
                     postQueueDeadline = nil
+                    queueGoneSince = nil
                     confirming = false
                     confirmHits = 0
                     gameTextHits = 0
@@ -2639,6 +2672,23 @@ enum SelfTest {
             let pass = r.hits == c.wantHits && r.fire == c.wantFire
             ok = ok && pass
             print("  \(pass ? "✅" : "❌") 连续确认·\(c.count) 位/已累计 \(c.hits) → 累计 \(r.hits)、触发 \(r.fire)")
+        }
+
+        print("  —— 排队页面消失判定（任意非排队画面）——")
+        let qgNow = Date()
+        let qgCases: [(Bool, Bool, ScreenState, Date?, Bool, Bool)] = [
+            (true, false, .queueing, nil, false, false),                       // 还在排队
+            (true, false, .game, nil, true, false),                            // 第一次消失 → 等 2 秒
+            (true, false, .launcherHome, qgNow.addingTimeInterval(-2), false, true), // 复检仍消失 → 弹
+            (true, false, .unreadable, qgNow.addingTimeInterval(-2), false, true),   // 黑屏也算
+            (true, true, .game, nil, false, false),                            // 已提醒
+            (false, false, .game, nil, false, false),                          // 没排过队
+        ]
+        for c in qgCases {
+            let r = queueGoneDecision(seenQueue: c.0, notified: c.1, state: c.2, since: c.3, now: qgNow)
+            let pass = r.start == c.4 && r.fire == c.5
+            ok = ok && pass
+            print("  \(pass ? "✅" : "❌") 页面消失·\(c.2) → start=\(r.start) fire=\(r.fire)")
         }
 
         print("  —— 网络提示识别（避免误伤页脚）——")
