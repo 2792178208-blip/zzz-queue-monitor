@@ -20,7 +20,7 @@ During peak hours the cloud queue can be one or two hours long. You want to go d
 ## Features
 
 - **Background recognition, zero interruption**: window-level capture via ScreenCaptureKit (works even when the window is fully covered), OCR via the system Vision framework. Screenshots stay in memory; nothing is written to disk or uploaded.
-- **Queue position parsing**: geometric matching (the number must sit on the same row, to the right of the "players ahead" label), immune to OCR reading order. If it can't be read, nothing is shown — no guessing.
+- **Queue position parsing (semantic + geometric, survives UI redesigns)**: (1) semantic regexes read `前方排队人数 341 位`, `前方 2025 人在排`, `排队人数: N` and similar wordings; (2) the booster/pass rows also print `0 人在排`, so candidates sitting on a paid row (邦邦点 / 畅玩卡 / quality switcher) are down-weighted and never win; (3) if OCR splits the label and the number into two items, a bounding-box fallback picks the number on the same row, right of the label; (4) the estimated wait is read too (`约等122分钟`). If nothing can be read, nothing is shown — only a raw-OCR line goes to the log, never a made-up number.
 - **Queue-success alert**: confirms "queue popup is gone + the frame is a live video stream", or recognises the login screen anchors (`点击进入游戏 / 点击登录 / 切换账号`). Static login screens are handled too.
 - **Near-turn alert**: one extra notification when players ahead drops below a configurable threshold (default 5, 1–99, can be disabled). Fires once per queue.
 - **Auto speed-up**: when players ahead is below a configurable threshold (default 10), polling switches to a configurable interval (default 30s). Both values adjustable; never slower than your base interval.
@@ -116,6 +116,7 @@ find window (title / process name contains "绝区零")
 ./zzz-monitor --once                          # one check, then exit
 ./zzz-monitor --self-test                     # self-test (classifier / geometry / OCR / window / permissions)
 ./zzz-monitor --capture-image /tmp/x.png      # capture through the exact monitoring path and print OCR text
+./zzz-monitor --ocr-dump /tmp/x.png           # per-item OCR (with bounding boxes) + count/ETA parsing (UI-change triage)
 ./zzz-monitor --diag-notify [--ask]           # inspect / request notification authorization
 ./zzz-monitor --ui-test                       # fire one real alert without touching the running instance
 ./zzz-monitor --ui-snapshot /tmp/ui           # render the UI off-screen to PNG (layout check)
@@ -139,7 +140,8 @@ It keeps trying to capture the background surface (cloud games usually keep rend
 The watchdog does not rely on a fixed path: it matches the Chinese cloud name, the cloud bundle ID (`com.miHoYo.cloudgames.*`), the `CloudGame` executable, or the English cloud name — so renames and version bumps still match. If the window title changes to English, it also falls back to the process identity. Screen Recording / Notification permissions survive app updates thanks to stable signing; if a major OS update resets them, the app prompts and restarts automatically.
 
 **A game update broke recognition?**
-Edit `queueKeywords / gameStrongKeywords / launcherKeywords` at the top of `zzz_monitor.swift`. Run `--capture-image` first to see the actual OCR text, then adjust. The self-test's real-screenshot regression will remind you if it breaks.
+Run `./zzz-monitor --ocr-dump shot.png` (or `--capture-image` for a live window). It prints every OCR item with its bounding box, the classification, the count and the ETA — then adjust `queueKeywords / queueCountPatterns / payRowKeywords` at the top of `zzz_monitor.swift`.
+The parser itself is two-layered (semantic regexes + geometry), so as long as the screen still says something like "players ahead / N in queue", most redesigns need no code change. If the queue popup is recognised but no number can be read, the log keeps one line: `⚠️ Queue popup detected but no count found (UI may have changed) → raw OCR: …`.
 
 **Why doesn't my Mac sleep while monitoring?**
 Intentional, to avoid interrupting recognition. You can turn it off in Settings.
@@ -153,7 +155,7 @@ Intentional, to avoid interrupting recognition. You can turn it off in Settings.
 ## Limitations
 
 - macOS only.
-- Recognition depends on UI text; a game update may require keyword changes.
+- Recognition depends on UI text. Semantic + geometric fallbacks cover most redesigns, but a complete overhaul may still require updating `queueCountPatterns`.
 - A minimized window or a sleeping display may prevent real-time capture.
 - Unofficial; no guarantee of compatibility with future versions.
 

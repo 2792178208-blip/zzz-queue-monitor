@@ -51,8 +51,61 @@ func t(_ zh: String, _ en: String) -> String { L10n.lang == .zh ? zh : en }
 /// 因此 LaunchAgent 标签、偏好域、通知名与升级前完全一致。
 let appBundleID: String = Bundle.main.bundleIdentifier ?? "io.github.zzzqueue.monitor"
 
-/// 排队弹窗特征（弹窗内的大字标题/行项）
-let queueKeywords = ["排队中", "前方排队人数", "预计等待", "退出排队", "排队"]
+/// 排队弹窗**强特征**：出现即基本可判定（旧版「排队中…/前方排队人数/退出排队」
+/// 与新版「排队中⋯/免费时长队列/前方 2025 人在排」都在覆盖范围内）
+let queueKeywords = ["排队中", "排队人数", "退出排队", "取消排队", "正在排队",
+                     "排队等待", "排队队列", "等候中", "前方排队"]
+/// 排队弹窗**弱特征**：单独出现不足以判定（启动器/活动页也可能写「排队」「队列」），
+/// 必须再配合「人数/分钟/预计/等待/时长」这类上下文词。UI 改文案时按语义兜底。
+let queueWeakKeywords = ["排队", "队列", "等候", "前方"]
+
+/// 「排队人数」数值模式（正则；score 越大越可信）。
+/// 与具体 UI 文案解耦：只要还保留「前方 / 人数 / N 人在排」这类语义就能读到数值，
+/// 所以「前方排队人数 341 位」（旧版）和「前方2025人在排」（新版）都能命中。
+let queueCountPatterns: [(pattern: String, score: Int)] = [
+    (#"前方\s*排队人数[^\d\n]{0,4}(\d{1,7})"#, 100),          // 旧版：前方排队人数 341 位
+    (#"前方\s*(\d{1,7})\s*(?:人|位|名)?\s*(?:在排|排队|等待|等候)"#, 96),  // 新版：前方2025人在排
+    (#"排队人数[^\d\n]{0,4}(\d{1,7})"#, 92),                     // 泛指：排队人数：341
+    (#"前方\s*(\d{1,7})\s*(?:人|位|名)"#, 88),                   // 前方 341 位
+    (#"(?:排队|队列)[^\d\n]{0,3}(\d{1,7})\s*(?:人|位|名)"#, 70),  // 队列 341 人
+    (#"(\d{1,7})\s*(?:人|位|名)\s*(?:在排|排队|等待|等候)"#, 60),  // 341 人在排（弱）
+]
+/// 付费/加速行关键词：这些行里也会写「0 人在排」（邦邦点 / 畅玩卡 / 画质切换），
+/// 是排队人数的干扰项；按「同一行上下文」整体降权，避免把真人数读成 0。
+let payRowKeywords = ["邦邦点", "畅玩卡", "典藏计划", "画质", "画面", "开通",
+                      "购买", "充值", "立即开通", "秒速开玩"]
+
+/// 正则取第 1..count 个捕获组（不匹配的组返回空串）
+func regexGroups(_ pattern: String, in text: String, count: Int = 1) -> [[String]] {
+    guard !text.isEmpty, let re = try? NSRegularExpression(pattern: pattern) else { return [] }
+    let ns = text as NSString
+    return re.matches(in: text, range: NSRange(location: 0, length: ns.length)).map { m in
+        (1...count).map { i in
+            guard i < m.numberOfRanges, m.range(at: i).location != NSNotFound else { return "" }
+            return ns.substring(with: m.range(at: i))
+        }
+    }
+}
+
+/// 正则取数字（ASCII 数字拼接后转 Int）
+func regexInts(_ pattern: String, in text: String) -> [Int] {
+    regexGroups(pattern, in: text).compactMap { g in
+        let d = g[0].filter { $0.isASCII && $0.isNumber }
+        return d.isEmpty ? nil : Int(d)
+    }
+}
+
+/// 是否为排队画面（纯函数，可单测）。
+/// 判定顺序：强特征 → 能解析出「前方 N 人在排」这类结构 → 弱特征 + 上下文词。
+/// 这样即使运营把标题从「排队中」改成别的说法，只要还留着人数行就不会漏判。
+func queueSignal(in text: String) -> Bool {
+    if queueKeywords.contains(where: text.contains) { return true }
+    if queueCountPatterns.contains(where: { $0.score >= 70 && !regexInts($0.pattern, in: text).isEmpty }) {
+        return true
+    }
+    guard queueWeakKeywords.contains(where: text.contains) else { return false }
+    return ["人数", "分钟", "预计", "等待", "时长"].contains(where: text.contains)
+}
 /// **强游戏信号**：只出现在真正的游戏画面（登录页/游戏内），优先级高于启动器关键词。
 /// 依据《绝区零》登录页的真实稳定锚点：中下「点击进入游戏」按钮、登录弹窗「点击登录/切换账号」、
 /// 右上「适龄提示 16+」、底部版本号；「点击屏幕」兼容主机/移动端文案。
@@ -109,7 +162,7 @@ func cjkCount(_ s: String) -> Int {
 }
 
 func classify(_ text: String) -> ScreenState {
-    if queueKeywords.contains(where: text.contains) { return .queueing }
+    if queueSignal(in: text) { return .queueing }
     // 强游戏信号优先：进入游戏后即使还能读到启动器残留文字，也应判为游戏
     if gameStrongKeywords.contains(where: text.contains) { return .game }
     if launcherKeywords.contains(where: text.contains) { return .launcherHome }
@@ -117,29 +170,95 @@ func classify(_ text: String) -> ScreenState {
     return .unreadable
 }
 
-/// 几何提取「前方排队人数」数值（纯函数，可单元测试）：
-/// 数值与「排队人数」标签同一行（y 区间重叠）、位于标签起始右侧、含 ASCII 数字；
-/// 与 OCR 的读取顺序完全无关。找不到或不确定时返回 nil（宁可少显示，不显示错值）。
+/// 两块包围盒是否同一行（y 区间重叠 ≥ 35%）
+func sameRow(_ a: CGRect, _ b: CGRect) -> Bool {
+    let overlap = min(a.maxY, b.maxY) - max(a.minY, b.minY)
+    return overlap > max(a.height, b.height, 0.0001) * 0.35
+}
+
+/// 与某块同一行的所有文字（用于判断这一行是不是付费/加速行）
+func rowTexts(_ items: [OCRItem], at box: CGRect) -> [String] {
+    items.filter { sameRow($0.box, box) }.map(\.text)
+}
+
+/// 一整段文字基本只是个数字（容忍图标/单位，排除时间与价格）
+func bareNumber(_ s: String) -> Int? {
+    let digits = s.filter { $0.isASCII && $0.isNumber }
+    guard !digits.isEmpty, digits.count <= 7 else { return nil }
+    guard s.count - digits.count <= 4 else { return nil }
+    if ["分钟", "小时", "秒", "元", "点", "%"].contains(where: s.contains) { return nil }
+    return Int(digits)
+}
+
+/// 是否「排队人数」这类标签（用于几何兜底：标签与数值被 OCR 拆成两条时）
+func isQueueLabel(_ s: String) -> Bool {
+    ["排队", "队列", "前方", "人数"].contains(where: s.contains)
+}
+
+/// 几何提取「前方排队人数」数值（纯函数，可单元测试）。
+/// 分三层，与 OCR 读取顺序、与具体 UI 文案都无关：
+/// 1) **文本层多模式打分**：新版「前方2025人在排」、旧版「前方排队人数 341 位」都直接命中；
+/// 2) **干扰项降权**：付费/加速行（邦邦点、畅玩卡、画质切换）里也写「0 人在排」，
+///    同行出现这些词就从该候选里扣分，避免把真人数读成 0；
+/// 3) **几何兜底**：标签和数值被拆成两条时，取同一行、标签右侧的纯数字块。
+/// 同分不同值 → 返回 nil（宁可少显示，不显示错值）。
 func extractQueueCount(items: [OCRItem]) -> Int? {
-    func digits(_ s: String) -> Int? {
-        let d = String(s.filter { $0.isASCII && $0.isNumber })
-        return d.isEmpty ? nil : Int(d)
+    var cand: [(value: Int, score: Int)] = []
+
+    for it in items {
+        let row = rowTexts(items, at: it.box)
+        let payRow = row.contains { line in payRowKeywords.contains(where: line.contains) }
+        let idRow = it.text.contains("通行证") || it.text.contains("账号")
+
+        for p in queueCountPatterns {
+            for v in regexInts(p.pattern, in: it.text) {
+                var s = p.score
+                if payRow { s -= 70 }
+                if idRow { s -= 200 }
+                cand.append((v, s))
+            }
+        }
+
+        // 几何兜底：标签在左、数值在右，两条分开（旧版 UI 的常见切分）
+        if isQueueLabel(it.text) {
+            for other in items where other.text != it.text || other.box != it.box {
+                guard sameRow(other.box, it.box) else { continue }
+                guard other.box.minX >= it.box.minX + it.box.width * 0.2 else { continue }
+                guard let v = bareNumber(other.text) else { continue }
+                cand.append((v, payRow ? 40 : 80))
+            }
+        }
     }
-    guard let label = items.first(where: { $0.text.contains("排队人数") }) else { return nil }
-    // OCR 把标签和数值连读成一条时，直接从标签文本取数（①/ⓘ 非 ASCII 自动排除）
-    if let v = digits(label.text) { return v }
-    let b = label.box
-    var best: (x: CGFloat, v: Int)?
-    for it in items where it.text != label.text {
-        guard let v = digits(it.text) else { continue }
-        let o = it.box
-        let overlap = min(o.maxY, b.maxY) - max(o.minY, b.minY)
-        let rowH = max(b.height, o.height, 0.0001)
-        guard overlap > rowH * 0.35 else { continue }          // 必须与标签同一行
-        guard o.minX >= b.minX else { continue }               // 必须在标签起始右侧
-        if best == nil || o.minX < best!.x { best = (o.minX, v) }
+
+    guard let top = cand.map(\.score).max(), top > 0 else { return nil }
+    let best = cand.filter { $0.score == top }
+    guard Set(best.map(\.value)).count == 1 else { return nil }
+    return best[0].value
+}
+
+/// 界面上「（前方 N 位 · 预计 X 分钟）」的拼接（三处复用，缺哪个就省哪个）
+func queueSummary(count: Int?, eta: String?) -> String {
+    switch (count, eta) {
+    case let (c?, e?): return t("（前方 \(c) 位 · 预计 \(e)）", " (\(c) ahead · ETA \(e))")
+    case let (c?, nil): return t("（前方 \(c) 位）", " (\(c) ahead)")
+    case let (nil, e?): return t("（预计 \(e)）", " (ETA \(e))")
+    default: return ""
     }
-    return best?.v
+}
+
+/// 预计等待时间（纯函数）：兼容「约等122分钟」「>90 分钟」「1 小时 30 分」「约 2 小时」。
+/// 只用于展示与日志，读不到就返回 nil，绝不影响人数判定。
+func extractQueueETA(items: [OCRItem]) -> String? {
+    let text = items.map(\.text).joined(separator: " ")
+    for g in regexGroups(#"(\d{1,3})\s*小时\s*(?:(\d{1,3})\s*分)?"#, in: text, count: 2) {
+        guard let h = Int(g[0]) else { continue }
+        return g[1].isEmpty ? "\(h) 小时" : "\(h) 小时 \(g[1]) 分"
+    }
+    for g in regexGroups(#"([>＞]?)\s*(\d{1,4})\s*分钟"#, in: text, count: 2) {
+        guard let m = Int(g[1]), m < 10000 else { continue }
+        return g[0].isEmpty ? "\(m) 分钟" : ">\(m) 分钟"
+    }
+    return nil
 }
 
 /// 是否该发「临近提醒」（纯函数，可单元测试）
@@ -1993,6 +2112,8 @@ final class Monitor {
     private var permissionPrompted = false
     private var seenQueue = false            // 本轮是否已观察到排队弹窗
     private var lastCount: Int?              // 最近一次前方人数
+    private var lastETA: String?             // 最近一次预计等待（读不到为 nil）
+    private var layoutWarned = false         // 已就「排队页读不到人数」提示过一次（UI 改版排查用）
     private var notified = false             // 本轮是否已通知
     private var confirming = false           // 排队弹窗消失后的快速确认阶段
     private var confirmHits = 0
@@ -2244,6 +2365,7 @@ final class Monitor {
             log(t("⚠️ 网络提示：\(hit)，已发送", "⚠️ Network prompt: \(hit), alert sent"))
         }
         let queueCountRaw: Int? = state == .queueing ? extractQueueCount(items: ocrResult?.observations ?? []) : nil
+        let queueETA: String? = state == .queueing ? extractQueueETA(items: ocrResult?.observations ?? []) : nil
         var queueCount = queueCountRaw
         if !gui, let sim = opts.simulateCount, state == .queueing {
             queueCount = sim
@@ -2253,6 +2375,14 @@ final class Monitor {
 
         switch state {
         case .queueing:
+            if !seenQueue { layoutWarned = false }   // 新一次排队：允许再提示一次「读不到人数」
+            lastETA = queueETA
+            // 读不到人数时留一条可诊断的日志（只记一次）：下次 UI 再改版，直接从日志看原始 OCR
+            if queueCount == nil, !layoutWarned {
+                layoutWarned = true
+                log(t("⚠️ 识别到排队弹窗，但没读到人数（UI 可能改版）→ 原始 OCR：\(preview(text, limit: 220))",
+                      "⚠️ Queue popup detected but no count found (UI may have changed) → raw OCR: \(preview(text, limit: 220))"))
+            }
             if let c = queueCount {
                 lastCount = c
                 // 临近提醒：低于阈值并连续两次确认才提醒一次（同一次排队不重复）
@@ -2287,7 +2417,7 @@ final class Monitor {
             } else if actual >= Settings.shared.intervalEffective {
                 fastModeLogged = false
             }
-            log(t("🚶 排队中", "🚶 Queueing") + (queueCount.map { t("（前方 \($0) 位）", " (\($0) ahead)") } ?? "")
+            log(t("🚶 排队中", "🚶 Queueing") + queueSummary(count: queueCount, eta: queueETA)
                 + t("｜画面: ", " | screen: ") + "\(preview(text))\(timing)")
 
         case .launcherHome:
@@ -2420,7 +2550,7 @@ final class Monitor {
         switch state {
         case .queueing:
             sym = "hourglass"
-            statusText = t("排队中", "Queueing") + (queueCount.map { t("（前方 \($0) 位）", " (\($0) ahead)") } ?? "")
+            statusText = t("排队中", "Queueing") + queueSummary(count: queueCount, eta: queueETA)
         case .launcherHome:
             sym = "desktopcomputer"
             statusText = "\(state)"
@@ -2448,8 +2578,8 @@ final class Monitor {
         return meanAbsDiff(prev, cur) >= 2.0
     }
 
-    private func preview(_ text: String) -> String {
-        String(text.replacingOccurrences(of: "\n", with: " ").prefix(60))
+    private func preview(_ text: String, limit: Int = 60) -> String {
+        String(text.replacingOccurrences(of: "\n", with: " ").prefix(limit))
     }
 
     /// 授权后自动重启（TCC 权限对新启动的进程才稳定生效）
@@ -2573,6 +2703,10 @@ enum SelfTest {
             ("排队中… 云服务器资源紧张，进入游戏后将使用免费时长。前方排队人数 341 位 预计等待时间 >90 分钟 退出排队",
              .queueing, "排队弹窗"),
             ("排队中⋯ 前方排队人数① ◆ 预计等待时间① >90分钟", .queueing, "排队弹窗（无数字也不误判）"),
+            ("排队中⋯ 云服务器资源紧张，进入游戏后将使用免费时长。免费时长队列 前方2025人在排 约等122分钟 排队中 使用邦邦点可更快排到！0人在排 使用畅玩卡可立刻开玩！开始游戏",
+             .queueing, "排队弹窗（新版 UI：前方 2025 人在排）"),
+            ("正在排队 · 免费时长队列 · 前方 0 人 · 约等 3 分钟", .queueing, "排队弹窗（新版文案变体）"),
+            ("排队失败，请稍后重试", .game, "排队失败（不算排队页面）"),
             ("全端支持·畅享PC画质 购买典藏计划 开通畅玩卡 不限时长 秒速开玩 免费时长 517 分钟 开始游戏",
              .launcherHome, "启动器主页"),
             ("点击进入游戏 适龄提示 16+ CADPA 点击登录 切换账号 CNPRODWin3.0.0_R17093596",
@@ -2631,12 +2765,46 @@ enum SelfTest {
                 mk("开始游戏", 0.4, 0.5, 0.1, rh),
                 mk("259位", 0.6, 0.5, 0.06, rh),
             ], nil),
+            // 2026-12 新版 UI：标题仍是「排队中」，人数行改成「前方2025人在排」，
+            // 且邦邦点/畅玩卡行也写「0人在排」——必须读 2025 而不是 0。
+            ("新版 UI「前方2025人在排」（付费行 0 人在排 作干扰）", [
+                mk("｛免费时长队列", 0.323, 0.564, 0.086, 0.030),
+                mk("前方2025人在排", 0.516, 0.585, 0.090, 0.021),
+                mk("约等122分钟", 0.544, 0.560, 0.063, 0.021),
+                mk("排队中", 0.645, 0.575, 0.032, 0.019),
+                mk("0人在排", 0.562, 0.445, 0.044, 0.021),
+                mk("• PC画质", 0.312, 0.444, 0.051, 0.021),
+                mk("购买邦邦点", 0.635, 0.447, 0.054, 0.021),
+            ], 2025),
+            ("新版 UI·付费行只有干扰项时不冒充人数", [
+                mk("使用邦邦点可更快排到！", 0.312, 0.476, 0.149, 0.034),
+                mk("0人在排", 0.562, 0.445, 0.044, 0.021),
+                mk("• PC画质", 0.312, 0.444, 0.051, 0.021),
+            ], nil),
+            ("多个弱候选不同值 → 不猜", [
+                mk("120人在排", 0.5, 0.5, 0.06, 0.02),
+                mk("35人在排", 0.5, 0.3, 0.06, 0.02),
+            ], nil),
         ]
         for (name, items, want) in geoCases {
             let got = extractQueueCount(items: items)
             let pass = got == want
             ok = ok && pass
             print("  \(pass ? "✅" : "❌") 几何提取·\(name) → \(got.map { "前方 \($0) 位" } ?? "nil")")
+        }
+
+        print("  —— 预计等待时间解析（只作展示，读不到不影响人数）——")
+        let etaCases: [(String, [OCRItem], String?)] = [
+            ("新版「约等122分钟」", [mk("约等122分钟", 0.54, 0.56, 0.06, 0.02)], "122 分钟"),
+            ("旧版「>90分钟」", [mk("预计等待时间 ⓘ >90分钟", 0.36, 0.47, 0.22, rh)], ">90 分钟"),
+            ("小时 + 分钟", [mk("预计等待 1小时30分", 0.36, 0.47, 0.22, rh)], "1 小时 30 分"),
+            ("读不到 → nil", [mk("排队中", 0.3, 0.6, 0.1, rh)], nil),
+        ]
+        for (name, items, want) in etaCases {
+            let got = extractQueueETA(items: items)
+            let pass = got == want
+            ok = ok && pass
+            print("  \(pass ? "✅" : "❌") 等待时间·\(name) → \(got ?? "nil")")
         }
 
         print("  —— 临近提醒判定（少于阈值只提醒一次）——")
@@ -2746,11 +2914,12 @@ enum SelfTest {
             let text = ocr?.text ?? ""
             let state = classify(text)
             let count = state == .queueing ? extractQueueCount(items: ocr?.observations ?? []) : nil
+            let eta = state == .queueing ? extractQueueETA(items: ocr?.observations ?? []) : nil
             print("  图片: \(path)")
             print("  完整识别文本:")
             for line in text.split(separator: "\n") { print("    | \(line)") }
             if case .queueing = state {
-                print("  ✅ 正确识别为排队中 → \(state)\(count.map { "（前方 \($0) 位）" } ?? "")")
+                print("  ✅ 正确识别为排队中 → \(state)\(queueSummary(count: count, eta: eta))")
             } else {
                 print("  ❌ 未识别为排队中（得到: \(state)）")
                 ok = false
@@ -2844,6 +3013,7 @@ struct Options {
     var uiSnapshot: String? = nil
     var uiTest = false
     var simulateCount: Int? = nil   // 仅调试：伪造排队人数，用于验证临近提醒/加速（仅 CLI 生效）
+    var ocrDump: String? = nil      // 仅调试：对指定图片打印逐条 OCR + 解析结果（UI 改版排查）
 
     static func parse(_ args: [String]) -> Options {
         var o = Options()
@@ -2856,6 +3026,7 @@ struct Options {
             case "--capture-image":  i += 1; if i < args.count { o.captureImage = args[i] }
             case "--ui-snapshot":    i += 1; if i < args.count { o.uiSnapshot = args[i] }
             case "--simulate-count": i += 1; if i < args.count, let v = Int(args[i]) { o.simulateCount = v }
+            case "--ocr-dump":       i += 1; if i < args.count { o.ocrDump = args[i] }
             case "--diag-notify": o.diagNotify = true
             case "--ask":         o.askNotify = true
             case "--ui-test":     o.uiTest = true
@@ -2909,6 +3080,7 @@ func printHelp() {
       --once                 检查一次后退出（无界面）
       --self-test            运行自检（无界面）
       --test-image <路径>    对指定图片执行 OCR+分类（配合 --self-test）
+      --ocr-dump <路径>      打印该图片的逐条 OCR（含包围盒）与人数/等待解析（UI 改版排查）
       --capture-image <路径> 用监控同款截图路径保存一张窗口截图（调试用）
       --test-notify          自检时发送一条测试提醒
       --diag-notify [--ask]  打印通知授权状态（--ask 会请求一次授权）
@@ -2935,6 +3107,24 @@ struct App {
         }
         if let dir = opts.uiSnapshot {
             await runUISnapshot(to: dir)
+            return
+        }
+        if let path = opts.ocrDump {
+            // UI 改版排查：对任意截图打印逐条 OCR（含包围盒）与解析结论
+            guard let img = loadCGImage(path) else { print("❌ 读不到图片: \(path)"); exit(2) }
+            guard let ocr = try? recognizeText(img) else { print("❌ OCR 失败"); exit(3) }
+            print("图片: \(path)  \(img.width)×\(img.height)")
+            print("分类: \(classify(ocr.text))")
+            print("人数: \(extractQueueCount(items: ocr.observations).map(String.init) ?? "nil")")
+            print("预计: \(extractQueueETA(items: ocr.observations) ?? "nil")")
+            print("—— 逐条 OCR（x/y/w/h 归一化，原点左下）——")
+            for (i, it) in ocr.observations.enumerated() {
+                print(String(format: "%2d x=%.3f y=%.3f w=%.3f h=%.3f | %@",
+                             i, it.box.minX, it.box.minY, it.box.width, it.box.height,
+                             maskSensitive(it.text)))
+            }
+            print("—— 完整文本 ——")
+            for line in ocr.text.split(separator: "\n") { print("  | \(line)") }
             return
         }
         if let path = opts.captureImage {
