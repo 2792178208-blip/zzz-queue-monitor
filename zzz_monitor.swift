@@ -15,7 +15,8 @@
 // 仅依赖系统框架：ScreenCaptureKit / Vision / CoreGraphics / AppKit（macOS 14+），无第三方依赖。
 // 截图只留在内存里解析文字，不落盘、不上传；日志写 ~/Library/Logs/云绝区零排队监控.log
 //
-// 编译：swiftc -O -swift-version 5 -parse-as-library zzz_monitor.swift -o zzz-monitor
+// 编译：swiftc -O -swift-version 5 -parse-as-library -target arm64-apple-macos14.0 zzz_monitor.swift -o zzz-monitor
+//      （打包/发布走 ./make_app.sh：固定 macOS 14.0 部署目标并合成 Universal 二进制）
 // 自检：./zzz-monitor --self-test [--test-image tests/queue_screen.png]
 
 import AppKit
@@ -272,15 +273,41 @@ func queueSummary(count: Int?, eta: String?) -> String {
 
 /// 预计等待时间（纯函数）：兼容「约等122分钟」「>90 分钟」「1 小时 30 分」「约 2 小时」。
 /// 只用于展示与日志，读不到就返回 nil，绝不影响人数判定。
+/// 新版界面弹窗背后还露着启动器页的「免费时长 577 分钟」，所以按「上下文词加分 + 排除时长宣传行」挑最可信的一条。
 func extractQueueETA(items: [OCRItem]) -> String? {
+    let etiContext = ["约等", "预计", "约", "等待", "剩余", "还需", "大约"]
+    // 注意：「免费时长」不能单独当广告词——排队弹窗自己的标题就是「免费时长队列」
+    let adWords = ["不限时长", "剩余免费", "时长卡", "畅玩卡"]
+    var best: (score: Int, text: String)?
+    func consider(_ score: Int, _ text: String) {
+        if best == nil || score > best!.score { best = (score, text) }
+    }
+    for it in items {
+        let row = rowTexts(items, at: it.box).joined(separator: " ")
+        if adWords.contains(where: { row.contains($0) || it.text.contains($0) }) { continue }
+        let score = 50 + (etiContext.contains(where: { it.text.contains($0) }) ? 20 : 0)
+                        + (etiContext.contains(where: { row.contains($0) }) ? 10 : 0)
+        for g in regexGroups(#"(\d{1,3})\s*小时\s*(?:(\d{1,3})\s*分)?"#, in: it.text, count: 2) {
+            guard let h = Int(g[0]) else { continue }
+            consider(score + 2, g[1].isEmpty ? "\(h) 小时" : "\(h) 小时 \(g[1]) 分")
+        }
+        for g in regexGroups(#"([>＞≥⩾]?)\s*(\d{1,4})\s*分钟"#, in: it.text, count: 2) {
+            guard let m = Int(g[1]), m < 10000 else { continue }
+            let sym = g[0].isEmpty ? "" : (g[0].contains("≥") || g[0].contains("⩾") ? "≥" : ">")
+            consider(score + (sym.isEmpty ? 0 : 2), "\(sym)\(m) 分钟")
+        }
+    }
+    if let b = best { return b.text }
+    // 兜底：标签与数值被 OCR 拆成两条时，退回整段文本匹配
     let text = items.map(\.text).joined(separator: " ")
     for g in regexGroups(#"(\d{1,3})\s*小时\s*(?:(\d{1,3})\s*分)?"#, in: text, count: 2) {
         guard let h = Int(g[0]) else { continue }
         return g[1].isEmpty ? "\(h) 小时" : "\(h) 小时 \(g[1]) 分"
     }
-    for g in regexGroups(#"([>＞]?)\s*(\d{1,4})\s*分钟"#, in: text, count: 2) {
+    for g in regexGroups(#"([>＞≥⩾]?)\s*(\d{1,4})\s*分钟"#, in: text, count: 2) {
         guard let m = Int(g[1]), m < 10000 else { continue }
-        return g[0].isEmpty ? "\(m) 分钟" : ">\(m) 分钟"
+        let sym = g[0].isEmpty ? "" : (g[0].contains("≥") || g[0].contains("⩾") ? "≥" : ">")
+        return "\(sym)\(m) 分钟"
     }
     return nil
 }
@@ -840,10 +867,13 @@ final class Settings {
     }
 }
 
-/// 播放系统 Glass 音效（NSSound(named:) 找不到时按文件路径兜底）
+/// 播放系统 Glass 音效（NSSound(named:) 找不到时按文件路径兜底，最后退回系统蜂鸣）
 func playGlassSound() {
     if let s = NSSound(named: "Glass") { s.play(); return }
-    NSSound(contentsOfFile: "/System/Library/Sounds/Glass.aiff", byReference: true)?.play()
+    if let s = NSSound(contentsOfFile: "/System/Library/Sounds/Glass.aiff", byReference: true) {
+        s.play(); return
+    }
+    NSSound.beep()
 }
 
 /// 静音的轻提示（只有画面、没有声音）：系统横幅可用就走系统横幅，否则用自绘横幅。
@@ -1154,8 +1184,17 @@ enum GameFollow {
         _ = (plist as NSDictionary).write(to: plistURL, atomically: true)
         let gui = "gui/\(getuid())"
         _ = launchctl(["bootout", "\(gui)/\(label)"])   // 忽略“未加载”报错，确保干净重建
-        _ = launchctl(["bootstrap", gui, plistURL.path])
-        log(t("🔗 联动看门狗已安装并启动（LaunchAgent: \(label)）", "🔗 Follow-the-game watchdog installed and started (LaunchAgent: \(label))"))
+        var booted = launchctl(["bootstrap", gui, plistURL.path])
+        if !booted {   // bootout 可能异步完成，稍等重试一次
+            usleep(400_000)
+            booted = launchctl(["bootstrap", gui, plistURL.path])
+        }
+        if booted {
+            log(t("🔗 联动看门狗已安装并启动（LaunchAgent: \(label)）", "🔗 Follow-the-game watchdog installed and started (LaunchAgent: \(label))"))
+        } else {
+            log(t("❌ 联动看门狗安装失败（launchctl bootstrap），请重新打开应用或检查 \(plistURL.path)",
+                  "❌ Failed to install the follow-the-game watchdog (launchctl bootstrap); reopen the app or check \(plistURL.path)"))
+        }
     }
 
     static func uninstall() {
@@ -1258,8 +1297,16 @@ func runWatchdog() {
         }
     }
     func quitMonitor() {
-        for a in NSRunningApplication.runningApplications(withBundleIdentifier: appBundleID) {
-            a.terminate()
+        let apps = NSRunningApplication.runningApplications(withBundleIdentifier: appBundleID)
+        let pids = apps.map(\.processIdentifier)
+        for a in apps { a.terminate() }
+        // 兜底：App 若卡在阻塞调用里不响应退出请求，2 秒后补 SIGTERM，避免旧监控占着单实例锁不放
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+            for pid in pids where kill(pid, 0) == 0 {
+                kill(pid, SIGTERM)
+                log(t("⚠️ 监控未响应退出请求 → 已补发 SIGTERM（pid \(pid)）",
+                      "⚠️ Monitor did not quit on request → sent SIGTERM (pid \(pid))"))
+            }
         }
     }
 
@@ -2235,17 +2282,41 @@ enum GUIApp {
 // MARK: - 超时保护
 
 /// 给可能永久挂起的异步调用（尤其是 SCScreenshotManager）套一层超时。
-/// 到点就先返回 nil 让主循环继续，被取消的那次调用即使稍后返回也不会影响状态。
+/// 不能用 TaskGroup：group 返回前会等待所有子任务结束，若 SCK 真卡死（不响应取消），
+/// 即使超时分支先返回也出不来。这里用「谁先到谁恢复」的一次性 continuation：超时立即返回，
+/// 被放弃的调用即使稍后才返回也会被丢弃。
 func withTimeout<T>(seconds: Double, operation: @escaping () async -> T?) async -> T? {
-    await withTaskGroup(of: T?.self) { group in
-        group.addTask { await operation() }
-        group.addTask {
-            try? await Task.sleep(for: .seconds(seconds))
-            return nil
+    let gate = OnceGate<T?>()
+    return await withCheckedContinuation { (cont: CheckedContinuation<T?, Never>) in
+        gate.attach(cont)
+        Task {
+            let r = await operation()
+            gate.resume(with: r)
         }
-        let result = await group.next() ?? nil
-        group.cancelAll()
-        return result
+        Task {
+            try? await Task.sleep(for: .seconds(seconds))
+            gate.resume(with: nil)
+        }
+    }
+}
+
+/// 一次性闸门：只让第一个到达的结果恢复 continuation（跨线程安全）。
+private final class OnceGate<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cont: CheckedContinuation<T, Never>?
+    private var finished = false
+
+    func attach(_ c: CheckedContinuation<T, Never>) {
+        lock.lock(); cont = c; lock.unlock()
+    }
+
+    func resume(with value: T) {
+        lock.lock()
+        guard !finished, let c = cont else { lock.unlock(); return }
+        finished = true
+        cont = nil
+        lock.unlock()
+        c.resume(returning: value)
     }
 }
 
@@ -2260,6 +2331,19 @@ func recognizeTextWithTimeout(_ img: CGImage, seconds: Double = 20)
     }
     if sem.wait(timeout: .now() + seconds) == .success { return out }
     return nil
+}
+
+/// 同步读取通知授权状态（自检等同步上下文用，避免在 async 里直接 wait 信号量）
+func notificationStatusSync(timeout: TimeInterval = 3) -> UNAuthorizationStatus {
+    guard AppNotifications.isAvailable else { return .notDetermined }
+    var st: UNAuthorizationStatus = .notDetermined
+    let sem = DispatchSemaphore(value: 0)
+    UNUserNotificationCenter.current().getNotificationSettings { s in
+        st = s.authorizationStatus
+        sem.signal()
+    }
+    _ = sem.wait(timeout: .now() + timeout)
+    return st
 }
 
 // MARK: - 监控主循环
@@ -2277,6 +2361,7 @@ final class Monitor {
 
     private var permissionOK = CGPreflightScreenCaptureAccess()
     private var permissionPrompted = false
+    private var permissionWasRevoked = false   // 运行期间权限被收回过（重新授予后需重启才稳定生效）
     private var seenQueue = false            // 本轮是否已观察到排队弹窗
     private var lastCount: Int?              // 最近一次前方人数
     private var lastETA: String?             // 最近一次预计等待（读不到为 nil）
@@ -2418,7 +2503,7 @@ final class Monitor {
         guard Settings.shared.guardEnabled, seenQueue, !notified, !dormant, !confirming,
               guardWindowID != 0, guardGamePID != 0 else {
             let was = guardState.withLock { $0 }
-            _ = guardState.withLock { $0 = (false, false) }
+            guardState.withLock { $0 = (false, false) }
             if was != (false, false) { await MainActor.run { MainWindow.shared.refreshDetail() } }
             return
         }
@@ -2427,7 +2512,7 @@ final class Monitor {
         // 挂起与否每次都读，不和「窗口可见」绑定：万一系统在窗口仍在屏时挂起它，同样要立刻报
         let suspended = (taskSuspendCount(pid: guardGamePID) ?? 0) > 0
         let event = guardEpisode.poll(visible: visible, suspended: suspended, now: .now)
-        _ = guardState.withLock { $0 = (!visible, suspended) }
+        guardState.withLock { $0 = (!visible, suspended) }
         if was != (!visible, suspended) { await MainActor.run { MainWindow.shared.refreshDetail() } }
         if ProcessInfo.processInfo.environment["ZZZ_GUARD_DEBUG"] == "1" {
             // 排查守护问题用的逐次轮询日志（默认关闭）
@@ -2498,8 +2583,9 @@ final class Monitor {
     /// 执行一轮识别；返回 true 表示应退出（--once 模式）
     func tick() async -> Bool {
         lastCheckAt = Date()
-        // 屏幕录制权限
+        // 屏幕录制权限（每轮都查：系统大版本更新或隐私设置里被关掉时也能发现）
         if !CGPreflightScreenCaptureAccess() {
+            if permissionOK { permissionWasRevoked = true }   // 之前能用、现在被收回了
             if gui {
                 if !permissionPrompted {
                     permissionPrompted = true
@@ -2518,9 +2604,13 @@ final class Monitor {
             }
             return opts.once
         }
-        if !permissionOK {
+        if !permissionOK || permissionWasRevoked {
             permissionOK = true
-            log(t("✅ 屏幕录制权限已就绪，自动重启以生效…", "✅ Screen Recording granted, restarting to apply…"))
+            permissionPrompted = false
+            let wasRevoked = permissionWasRevoked
+            permissionWasRevoked = false
+            log(wasRevoked ? t("✅ 屏幕录制权限已重新授予，自动重启以生效…", "✅ Screen Recording re-granted, restarting to apply…")
+                           : t("✅ 屏幕录制权限已就绪，自动重启以生效…", "✅ Screen Recording granted, restarting to apply…"))
             if gui {
                 relaunchSelf()
                 exit(0)
@@ -2528,6 +2618,7 @@ final class Monitor {
         }
 
         guard let win = findGameWindow(filter: opts.windowFilter) else {
+            cachedSC = nil
             log(t("未找到匹配「\(opts.windowFilter)」的窗口，稍后重试…（可见窗口：\(windowCandidatesSummary())）",
                         "No window matching \"\(opts.windowFilter)\" yet, will retry… (visible windows: \(windowCandidatesSummary()))"))
             seenQueue = false
@@ -2548,14 +2639,20 @@ final class Monitor {
         guardGamePID = win.pid
         if minimized {
             // 窗口不在当前 Space（其他桌面 / 别的应用全屏 / 最小化）。被同桌面的其他窗口盖住不算，不会走到这里。
-            // 后台画面仍可能抓到（静止帧时状态会停留在旧值、不会误报）；但 iOS 应用在 Mac 上
-            // 会因此被系统挂起、排队中止——提示与预警统一由后台守护负责（guardPoll），这里只记一条日志。
+            // 这种状态下 ScreenCaptureKit 抓不到有效画面（每次都会报「无法开始流播放」），iOS 应用也会在
+            // 约 1 分钟后被系统挂起、排队中止——提示与预警统一由后台守护负责（guardPoll）。
+            // 所以这里直接跳过本轮截图 / OCR：既不再刷失败日志，也不空耗电；窗口切回桌面后 10 秒内恢复识别。
             if !minimizedWarned {
                 minimizedWarned = true
-                log(t("⚠️ 游戏窗口不在当前桌面（其他桌面 / 全屏应用 / 最小化）",
-                      "⚠️ Game window is not on the current desktop (other desktop / full-screen app / minimized)"))
+                log(t("⚠️ 游戏窗口不在当前桌面（其他桌面 / 全屏应用 / 最小化）→ 暂停截图，由后台守护提醒",
+                      "⚠️ Game window is not on the current desktop (other desktop / full-screen app / minimized) → capture paused; the background guard takes over"))
             }
             lastGray = nil
+            if confirming { confirming = false; confirmHits = 0; gameTextHits = 0 }   // 回到桌面后重新进入确认流程
+            nextDelayOverride = 10
+            await ui?.update(status: t("游戏不在当前桌面（切回后恢复识别）", "Game is off the current desktop (resumes when back)"),
+                             detail: currentDetailText(), symbol: "exclamationmark.triangle")
+            return opts.once
         } else {
             minimizedWarned = false
         }
@@ -2631,12 +2728,25 @@ final class Monitor {
 
         switch state {
         case .queueing:
-            if !seenQueue { layoutWarned = false }   // 新一次排队：允许再提示一次「读不到人数」
             if !seenQueue {
-                // 新一次排队：中止提示与后台守护状态重新开始计
+                // 新一次排队：上一次排队（可能中途关窗/退出过）遗留的状态一律清零，
+                // 否则临近提醒、网络提示、加速记录等会沿用旧值，导致这次排队不再提醒。
+                layoutWarned = false
                 abortNotified = false
                 guardAlertAt = nil
                 guardEpisode.reset()
+                lastCount = nil
+                lastETA = nil
+                nearNotified = false
+                nearLowHits = 0
+                networkNotified = false
+                fastModeLogged = false
+                gameTextHits = 0
+                noQueueGameHits = 0
+                confirming = false
+                confirmHits = 0
+                queueGoneSince = nil
+                postQueueDeadline = nil
             }
             lastETA = queueETA
             // 读不到人数时留一条可诊断的日志（只记一次）：下次 UI 再改版，直接从日志看原始 OCR
@@ -3111,6 +3221,11 @@ enum SelfTest {
             ("新版「约等122分钟」", [mk("约等122分钟", 0.54, 0.56, 0.06, 0.02)], "122 分钟"),
             ("旧版「>90分钟」", [mk("预计等待时间 ⓘ >90分钟", 0.36, 0.47, 0.22, rh)], ">90 分钟"),
             ("小时 + 分钟", [mk("预计等待 1小时30分", 0.36, 0.47, 0.22, rh)], "1 小时 30 分"),
+            ("排队弹窗的「约等122分钟」优先于背后启动器页的「免费时长 577分钟」", [
+                mk("约等122分钟", 0.54, 0.56, 0.06, 0.02),
+                mk("免费时长", 0.305, 0.092, 0.045, 0.021),
+                mk("577分钟", 0.305, 0.061, 0.073, 0.023),
+            ], "122 分钟"),
             ("读不到 → nil", [mk("排队中", 0.3, 0.6, 0.1, rh)], nil),
         ]
         for (name, items, want) in etaCases {
@@ -3354,13 +3469,7 @@ enum SelfTest {
 
         print("\n[6/7] 系统通知通道")
         if AppNotifications.isAvailable {
-            var notifyStatus: UNAuthorizationStatus = .notDetermined
-            let sem = DispatchSemaphore(value: 0)
-            UNUserNotificationCenter.current().getNotificationSettings { s in
-                notifyStatus = s.authorizationStatus
-                sem.signal()
-            }
-            _ = sem.wait(timeout: .now() + 3)
+            let notifyStatus = notificationStatusSync()
             switch notifyStatus {
             case .authorized, .provisional:
                 print("  ✅ 应用通知权限：\(AppNotifications.describe(notifyStatus))（横幅可用）")

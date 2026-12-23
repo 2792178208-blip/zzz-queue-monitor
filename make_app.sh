@@ -13,7 +13,20 @@ rm -rf "$DIST"
 mkdir -p "$DIST/stage"
 
 echo "[1/4] 编译"
-swiftc -O -swift-version 5 -parse-as-library zzz_monitor.swift -o "$DIST/zzz-monitor"
+# 部署目标固定为 macOS 14.0，与 Info.plist 的 LSMinimumSystemVersion 一致。
+# 不指定 -target 时 swiftc 会把「本机系统版本」写进 LC_BUILD_VERSION，发布出去在低版本 macOS 上直接打不开。
+# 同时编译 Apple Silicon 与 Intel 两个切片，lipo 成通用二进制。
+MACOS_MIN="${MACOS_MIN:-14.0}"
+SWIFT_FLAGS=(-O -swift-version 5 -parse-as-library)
+swiftc "${SWIFT_FLAGS[@]}" -target "arm64-apple-macos${MACOS_MIN}"  zzz_monitor.swift -o "$DIST/zzz-monitor-arm64"
+if swiftc "${SWIFT_FLAGS[@]}" -target "x86_64-apple-macos${MACOS_MIN}" zzz_monitor.swift -o "$DIST/zzz-monitor-x86_64"; then
+  lipo -create "$DIST/zzz-monitor-arm64" "$DIST/zzz-monitor-x86_64" -output "$DIST/zzz-monitor"
+  echo "✅ 通用二进制：$(lipo -archs "$DIST/zzz-monitor")"
+else
+  echo "⚠️ x86_64 切片编译失败，退回仅 arm64"
+  cp "$DIST/zzz-monitor-arm64" "$DIST/zzz-monitor"
+fi
+rm -f "$DIST/zzz-monitor-arm64" "$DIST/zzz-monitor-x86_64"
 
 echo "[2/4] 生成图标"
 mkdir -p "$DIST/icon.iconset"
@@ -34,8 +47,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundleDisplayName</key><string>${APP_NAME}</string>
     <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
     <key>CFBundleIdentifier</key><string>${BUNDLE_ID}</string>
-    <key>CFBundleVersion</key><string>1.2.2</string>
-    <key>CFBundleShortVersionString</key><string>1.2.2</string>
+    <key>CFBundleVersion</key><string>1.2.3</string>
+    <key>CFBundleShortVersionString</key><string>1.2.3</string>
     <key>CFBundleExecutable</key><string>zzz-monitor</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
@@ -65,6 +78,11 @@ fi
 
 echo "[4/4] 制作 DMG（含拖拽到 Applications 布局）"
 ln -s /Applications "$DIST/stage/Applications"
-hdiutil create -volname "$APP_NAME" -srcfolder "$DIST/stage" -ov -format UDZO "$DIST/$APP_NAME.dmg"
+# 新版 macOS 已弃用 hdiutil create（仍可用）；优先用 diskutil，老系统回退 hdiutil
+if diskutil image create from 2>&1 | grep -q "USAGE: diskutil image create from"; then
+  diskutil image create from --format UDZO --volumeName "$APP_NAME" "$DIST/stage" "$DIST/$APP_NAME.dmg" >/dev/null
+else
+  hdiutil create -volname "$APP_NAME" -srcfolder "$DIST/stage" -ov -format UDZO "$DIST/$APP_NAME.dmg"
+fi
 
 echo "完成 → $DIST/$APP_NAME.app / $DIST/$APP_NAME.dmg"
