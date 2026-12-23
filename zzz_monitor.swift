@@ -7,6 +7,11 @@
 // 核心逻辑：后台对「云·绝区零」窗口定时截图（不激活、不抢占前台）→ 系统 Vision 中文 OCR
 // 识别界面状态 → 排队成功、进入游戏时发送 macOS 系统通知。
 //
+// 后台守护（v1.2）：云·绝区零是 iOS 应用，窗口不在当前桌面（其他桌面 / 别的应用全屏 / 最小化）
+// 约 35~40 秒后会被 macOS 挂起（task_suspend），排队心跳随之中断、服务器判「排队已中止」。
+// 只是被同桌面的其他窗口盖住不受影响。外部进程无法阻止这次挂起，所以这里做的是
+// 「精确知情 + 及时预警」：识别中止弹窗、检测挂起并立刻提醒。
+//
 // 仅依赖系统框架：ScreenCaptureKit / Vision / CoreGraphics / AppKit（macOS 14+），无第三方依赖。
 // 截图只留在内存里解析文字，不落盘、不上传；日志写 ~/Library/Logs/云绝区零排队监控.log
 //
@@ -125,28 +130,46 @@ func networkPrompt(in text: String) -> String? {
     networkKeywords.first { text.contains($0) }
 }
 
+/// 「游戏启动失败 / 排队已中止」弹窗（v1.2 新增）。
+/// 根因：云·绝区零是 iOS 应用，在 Mac 上窗口不在当前桌面（其他桌面 / 别的应用全屏 / 最小化）
+/// 约 35~40 秒后会被 RunningBoard 挂起，心跳中断 → 服务器判排队中止 → 回到前台时弹这个框。
+/// 弹窗叠在启动器主页上，主页的「不限时长 / 免费时长」会被弱特征误判成「排队中」，所以必须先判它。
+let queueAbortKeywords = ["排队已中止", "排队中止", "排队已终止", "队列已中止"]
+
+/// 命中「排队已中止」弹窗（纯函数，可单测）
+func queueAbortSignal(in text: String) -> Bool {
+    if queueAbortKeywords.contains(where: text.contains) { return true }
+    // OCR 抖动兜底：弹窗标题 + 说明句里的稳定片段（任一组合）
+    if text.contains("游戏启动失败"),
+       text.contains("后台排队") || text.contains("设备息屏") { return true }
+    return text.contains("后台排队") && text.contains("网络断开")
+}
+
 /// 排队页面消失判定（纯函数，可单测）：
 /// 第一次看到非排队画面 → 2 秒后再确认；仍然非排队 → 立即弹窗。
 /// 这样既不会因单帧闪烁误报，也不会死等游戏画面。
 func queueGoneDecision(seenQueue: Bool, notified: Bool, state: ScreenState,
                        since: Date?, now: Date) -> (start: Bool, fire: Bool) {
-    guard seenQueue, !notified, state != .queueing else { return (false, false) }
+    // 中止弹窗（.queueAborted）由专门分支提醒，不走「排队界面已变化」的通用路径
+    guard seenQueue, !notified, state != .queueing, state != .queueAborted else { return (false, false) }
     guard let s = since else { return (true, false) }
     return (false, now.timeIntervalSince(s) >= 1.0)
 }
 
 enum ScreenState: Equatable, CustomStringConvertible {
     case queueing        // 排队中
+    case queueAborted    // 排队已中止弹窗（游戏启动失败 / 排队已中止）
     case launcherHome    // 启动器主页
     case game            // 云游戏画面
     case unreadable      // 没有可读文字（加载中/截图异常）
 
     var description: String {
         switch self {
-        case .queueing:     return t("排队中", "Queueing")
-        case .launcherHome: return t("启动器主页", "Launcher home")
-        case .game:         return t("游戏画面", "Game screen")
-        case .unreadable:   return t("无可读文字", "No readable text")
+        case .queueing:      return t("排队中", "Queueing")
+        case .queueAborted:  return t("排队已中止", "Queue aborted")
+        case .launcherHome:  return t("启动器主页", "Launcher home")
+        case .game:          return t("游戏画面", "Game screen")
+        case .unreadable:    return t("无可读文字", "No readable text")
         }
     }
 }
@@ -162,6 +185,7 @@ func cjkCount(_ s: String) -> Int {
 }
 
 func classify(_ text: String) -> ScreenState {
+    if queueAbortSignal(in: text) { return .queueAborted }   // 先于排队判定：弹窗叠在启动器主页上
     if queueSignal(in: text) { return .queueing }
     // 强游戏信号优先：进入游戏后即使还能读到启动器残留文字，也应判为游戏
     if gameStrongKeywords.contains(where: text.contains) { return .game }
@@ -342,11 +366,12 @@ func log(_ msg: String) {
     guard let lib = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first else { return }
     let dir = lib.appendingPathComponent("Logs", isDirectory: true)
     try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-    let file = dir.appendingPathComponent("云绝区零排队监控.log")
+    // 测试实例（ZZZ_INSTANCE_SUFFIX / ZZZ_LOG_FILE）可把日志写到别处，避免污染正式实例的日志
+    let file = dir.appendingPathComponent(ProcessInfo.processInfo.environment["ZZZ_LOG_FILE"] ?? "云绝区零排队监控.log")
     // 日志轮转：超过 4MB 保留一份 .1，避免长期运行无限增长
     if let size = (try? FileManager.default.attributesOfItem(atPath: file.path))?[.size] as? Int,
        size > 4_000_000 {
-        let backup = dir.appendingPathComponent("云绝区零排队监控.log.1")
+        let backup = dir.appendingPathComponent(file.lastPathComponent + ".1")
         try? FileManager.default.removeItem(at: backup)
         try? FileManager.default.moveItem(at: file, to: backup)
     }
@@ -368,6 +393,7 @@ struct GameWindow {
     let owner: String
     let bounds: CGRect
     let isOnScreen: Bool
+    let pid: pid_t     // 窗口所属进程（后台守护用它读取挂起计数）
 }
 
 func layer0Windows() -> [[String: Any]] {
@@ -395,7 +421,7 @@ func findGameWindow(filter: String) -> GameWindow? {
         let bounds = CGRect(x: v("X"), y: v("Y"), width: v("Width"), height: v("Height"))
         let onScreen = (w[kCGWindowIsOnscreen as String] as? Bool) ?? false
         hits.append(GameWindow(id: CGWindowID(truncatingIfNeeded: num),
-                               title: title, owner: owner, bounds: bounds, isOnScreen: onScreen))
+                               title: title, owner: owner, bounds: bounds, isOnScreen: onScreen, pid: pid))
     }
     // 多个命中时优先：在屏 > 标题带「云」
     func rank(_ w: GameWindow) -> Int {
@@ -411,6 +437,96 @@ func windowCandidatesSummary() -> String {
         let title = w[kCGWindowName as String] as? String ?? ""   // 无屏幕录制权限时标题可能为空
         return t("\(owner)/「\(title)」", "\(owner)/\"\(title)\"")
     }.joined(separator: t("、", ", "))
+}
+
+// MARK: - 后台守护（v1.2）：窗口可见性 / 进程挂起的精确检测
+//
+// 背景（本机 macOS 27 实测，证据见 HANDOVER §12）：
+// · 云·绝区零（com.miHoYo.cloudgames.Nap）是 iOS 应用。窗口只要不在当前 Space（其他桌面 / 别的应用
+//   原生全屏 / 最小化），UIKit 就把应用切到后台（onInvisibleSpace: 1）；约 35~40 秒后 RunningBoard
+//   用 task_suspend 挂起进程，网络心跳随之中断，服务器判「排队已中止」。
+//   窗口重新出现在当前 Space（或被激活）才会恢复运行。
+// · 窗口被同桌面的其他窗口完全盖住不算后台：应用仍是前台活跃，不会被挂起。
+// · 外部进程阻止不了也唤不醒：App Nap 开关 / 电源断言 / 截图 / AX 查询 / 事件投递 / Apple Events /
+//   不激活的 LaunchServices 重开，实测都不会让系统跳过或解除这次挂起；改别的应用窗口所属桌面的
+//   私有接口跨进程返回「无权限」。
+// 所以这里做的是「精确知情 + 及时预警」：一离开桌面、一被挂起就告诉用户，而不是几小时后回来看才发现失败。
+
+/// 游戏进程的 task 挂起计数：>0 表示已被系统挂起（task_suspend）。读不到（进程已退出 / 无权限）返回 nil。
+/// 只需 task_name 权限，本机对 App Store 的 iOS 应用可用；每次调用都会释放端口，不留泄漏。
+func taskSuspendCount(pid: pid_t) -> Int? {
+    var port: mach_port_t = 0
+    guard pid > 0, task_name_for_pid(mach_task_self_, pid, &port) == KERN_SUCCESS else { return nil }
+    defer { mach_port_deallocate(mach_task_self_, port) }
+    var info = task_basic_info_data_t()
+    var count = mach_msg_type_number_t(MemoryLayout<task_basic_info_data_t>.size / MemoryLayout<natural_t>.size)
+    let kr = withUnsafeMutablePointer(to: &info) {
+        $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+            task_info(port, task_flavor_t(TASK_BASIC_INFO_64), $0, &count)
+        }
+    }
+    guard kr == KERN_SUCCESS else { return nil }
+    return Int(info.suspend_count)
+}
+
+/// 某个窗口此刻是否在当前 Space 上。只查这一个窗口，开销很小，适合高频轮询。
+/// ⚠️ 按编号查询时，系统默认返回的是「相对该窗口的一组其他窗口」而不是它自己（实测返回 11~12 条），
+/// 必须加 .optionIncludingWindow 并逐条比对编号；窗口不在当前 Space 时返回空列表。
+func windowIsOnScreen(_ windowID: CGWindowID) -> Bool {
+    guard windowID != 0,
+          let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], windowID) as? [[String: Any]],
+          let w = list.first(where: { ($0[kCGWindowNumber as String] as? Int) == Int(windowID) }) else { return false }
+    return (w[kCGWindowIsOnscreen as String] as? Bool) ?? false
+}
+
+/// 后台守护在一个轮询点该做什么（纯函数，可单测）。
+/// 排队中：被系统挂起 → 立刻提醒（不看窗口是否可见）；窗口不在当前桌面 → 待满 20 秒先轻提示一次
+/// （刚切走一下不打扰）。同一段后台时间各只提醒一次，窗口回到当前桌面且恢复运行后重置。
+enum GuardEvent: Equatable { case none, invisible, suspended }
+
+func guardDecision(queueing: Bool, enabled: Bool, visible: Bool, suspended: Bool,
+                   hiddenSeconds: TimeInterval, invisibleNotified: Bool, suspendedNotified: Bool) -> GuardEvent {
+    guard enabled, queueing else { return .none }
+    if suspended { return suspendedNotified ? .none : .suspended }
+    guard !visible else { return .none }
+    if invisibleNotified || hiddenSeconds < 20 { return .none }
+    return .invisible
+}
+
+/// 一段「游戏不在当前桌面」时间内的提醒状态（值类型，便于单测「只响一次」）。
+/// 规则：
+/// · 窗口回到当前桌面且恢复运行 → 清零，下一次离开重新计；
+/// · 被挂起只在第一次报。之后哪怕被系统短暂唤醒又挂起，只要窗口还没回来就不重复；
+/// · 不在桌面但还没被挂起 → 满 20 秒轻提示一次。
+struct GuardEpisode {
+    private(set) var hiddenSince: ContinuousClock.Instant?
+    private(set) var invisibleNotified = false
+    private(set) var suspendedNotified = false
+
+    mutating func reset() {
+        hiddenSince = nil
+        invisibleNotified = false
+        suspendedNotified = false
+    }
+
+    /// 返回这次轮询该做的事
+    mutating func poll(visible: Bool, suspended: Bool, now: ContinuousClock.Instant) -> GuardEvent {
+        if visible, !suspended {
+            reset()
+            return .none
+        }
+        if hiddenSince == nil { hiddenSince = now }
+        let hidden = Double(hiddenSince!.duration(to: now).components.seconds)
+        let event = guardDecision(queueing: true, enabled: true, visible: visible, suspended: suspended,
+                                  hiddenSeconds: hidden, invisibleNotified: invisibleNotified,
+                                  suspendedNotified: suspendedNotified)
+        switch event {
+        case .none:       break
+        case .invisible:  invisibleNotified = true
+        case .suspended:  suspendedNotified = true
+        }
+        return event
+    }
 }
 
 // MARK: - 后台截图（不抢焦点）
@@ -497,6 +613,9 @@ enum AppNotifications {
     }
     /// 「可用」= 已授权或临时授权；其余（未决定/被拒）一律视为横幅不可用
     static var authorized: Bool { status == .authorized || status == .provisional }
+    /// 裸二进制（不在 .app 包里，比如项目目录里直接跑自检 / --once）调用 UNUserNotificationCenter.current()
+    /// 在 macOS 27 上会直接抛 NSException 崩溃（bundleProxyForCurrentProcess is nil）。命令行/自检路径必须先判断。
+    static var isAvailable: Bool { Bundle.main.bundleURL.pathExtension == "app" }
     static var lastError: String? {
         stateLock.lock(); defer { stateLock.unlock() }
         return _lastError
@@ -525,6 +644,7 @@ enum AppNotifications {
 
     /// 首次启动请求通知权限（系统弹一次「允许通知」）
     static func bootstrap() {
+        guard isAvailable else { return }   // 裸二进制：没有通知中心，提醒全部走兜底通道
         let center = UNUserNotificationCenter.current()
         center.delegate = NotificationDelegate.shared   // 关键：应用在前台时也展示横幅
         center.getNotificationSettings { s in store(s.authorizationStatus) }
@@ -546,6 +666,7 @@ enum AppNotifications {
 
     /// 重新读取授权状态（用户去系统设置改过之后刷新）
     static func refresh() {
+        guard isAvailable else { return }
         UNUserNotificationCenter.current().getNotificationSettings { s in
             store(s.authorizationStatus)
         }
@@ -553,6 +674,7 @@ enum AppNotifications {
 
     /// 同步读取授权状态（命令行诊断用）
     static func loadStatusSync(timeout: TimeInterval = 2) {
+        guard isAvailable else { return }   // 裸二进制：保持 .notDetermined，提醒会自动走兜底通道
         let sem = DispatchSemaphore(value: 0)
         var st: UNAuthorizationStatus = .notDetermined
         UNUserNotificationCenter.current().getNotificationSettings { s in
@@ -566,6 +688,7 @@ enum AppNotifications {
     /// 再次请求权限：已拒绝时系统不会再弹窗，这里直接引导去系统设置
     @MainActor
     static func requestAgain() {
+        guard isAvailable else { return }
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { granted, error in
             if let error { log(t("🔔 重新请求通知权限失败: \(error.localizedDescription)", "🔔 Re-requesting notification permission failed: \(error.localizedDescription)")) }
             UNUserNotificationCenter.current().getNotificationSettings { s in
@@ -593,6 +716,7 @@ enum AppNotifications {
     }
 
     static func post(title: String, message: String, sound: Bool) {
+        guard isAvailable else { return }
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = message
@@ -619,6 +743,7 @@ final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
 
 /// 横幅通知：GUI 模式走系统 UN 通道（归属「云绝区零排队监控」），命令行模式走 osascript
 func notifyBanner(title: String, message: String, sound: Bool = true) {
+    if ProcessInfo.processInfo.environment["ZZZ_NO_NOTIFY"] == "1" { return }   // 测试实例静音
     if runningAsGUIApp {
         AppNotifications.post(title: title, message: message, sound: sound)
     } else {
@@ -684,6 +809,11 @@ final class Settings {
         get { d.object(forKey: "power.keepawake") as? Bool ?? true }
         set { d.set(newValue, forKey: "power.keepawake") }
     }
+    /// 后台守护（v1.2）：排队期间游戏窗口不可见 / 被系统挂起时立即预警，并识别「排队已中止」弹窗（默认开）
+    var guardEnabled: Bool {
+        get { d.object(forKey: "guard.enabled") as? Bool ?? true }
+        set { d.set(newValue, forKey: "guard.enabled") }
+    }
     /// 人数少时自动加快识别
     var fastEnabled: Bool {
         get { d.object(forKey: "fast.enabled") as? Bool ?? true }
@@ -716,12 +846,28 @@ func playGlassSound() {
     NSSound(contentsOfFile: "/System/Library/Sounds/Glass.aiff", byReference: true)?.play()
 }
 
+/// 静音的轻提示（只有画面、没有声音）：系统横幅可用就走系统横幅，否则用自绘横幅。
+/// 用于「还没出事、只是提醒一下」的场合，把声音留给真正要处理的挂起报警。
+@MainActor
+func showSilentBanner(title: String, message: String) {
+    if ProcessInfo.processInfo.environment["ZZZ_NO_NOTIFY"] == "1" { return }   // 测试实例静音
+    if runningAsGUIApp, AppNotifications.authorized {
+        notifyBanner(title: title, message: message, sound: false)
+    } else if runningAsGUIApp {
+        BannerAlert.shared.show(title: title, message: message)
+    } else {
+        _ = sendNotification(title: title, message: message, sound: false)
+    }
+}
+
 /// 按当前设置真正发出一条提醒（横幅/弹窗/两者）
 /// 防漏报策略：系统横幅不可用时，纯横幅模式用自绘横幅兜底、两者模式用弹窗兜底——绝不静默失败。
+/// quiet: 为 true 时不发声（同一次事故已经响过一次时用），画面提醒照常。
 @MainActor
-func deliverNotification(title: String, message: String) {
+func deliverNotification(title: String, message: String, quiet: Bool = false) {
+    if ProcessInfo.processInfo.environment["ZZZ_NO_NOTIFY"] == "1" { return }   // 测试实例静音
     let style = Settings.shared.notifyStyle
-    let sound = Settings.shared.soundOn
+    let sound = Settings.shared.soundOn && !quiet
     let bannerOK = AppNotifications.authorized
 
     switch style {
@@ -923,6 +1069,12 @@ final class SuccessAlert: NSObject {
     }
 
     @objc private func dismiss() { panel?.orderOut(nil) }
+
+    /// 游戏恢复后自动收掉守护的「已被系统挂起」弹窗——只收标题匹配的那一条，不动「排队成功」等其他提醒
+    func dismissIfTitle(hasPrefix prefixes: [String]) {
+        guard let p = panel, p.isVisible, prefixes.contains(where: { titleText.hasPrefix($0) }) else { return }
+        p.orderOut(nil)
+    }
 
     /// 供 --ui-snapshot 离屏渲染，不显示到屏幕上
     func renderSnapshot(to path: String) {
@@ -1445,6 +1597,11 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
                                 target: self, action: #selector(powerChanged(_:)))
         powerBtn.state = s.keepAwake ? .on : .off
 
+        let guardBtn = NSButton(checkboxWithTitle: t("后台守护：游戏离开桌面 / 被挂起时提醒，一次只响一次",
+                                                     "Background guard: alert when the game leaves the desktop or gets suspended — once per incident"),
+                                target: self, action: #selector(guardChanged(_:)))
+        guardBtn.state = s.guardEnabled ? .on : .off
+
         let tryBtn = NSButton(title: t("试一试当前效果", "Test current alert"), target: self, action: #selector(tryNotify))
         tryBtn.bezelStyle = .rounded
 
@@ -1495,6 +1652,9 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
             powerBtn,
             note(t("关闭防休眠可省电，但系统睡着时无法识别（合盖不受本开关控制）。",
                    "Turning it off saves power, but nothing is detected while the Mac sleeps (lid close is unaffected).")),
+            guardBtn,
+            note(t("云·绝区零是 iOS 应用：排队时窗口一旦不在当前桌面（其他桌面 / 别的应用全屏 / 最小化），约 1 分钟后会被 macOS 挂起并中止排队，监控无法阻止。让游戏窗口留在你正在用的桌面上即可，被其他窗口完全盖住没关系；常切桌面可在程序坞把它「指定给 → 所有桌面」。",
+                   "ZZZ Cloud is an iOS app: while queueing, as soon as its window leaves the current desktop (another desktop / a full-screen app / minimized), macOS suspends it within ~1 min and the queue aborts — the monitor cannot prevent that. Just keep the window on the desktop you are using; it may be fully covered by other windows. If you switch desktops a lot, set the game to All Desktops from its Dock icon.")),
             NSStackView(views: [tryBtn, note(t("用当前设置真实发一条提醒", "Fire one real alert with current settings"))]),
             NSStackView(views: [section(t("语言", "Language")), langSeg, restartBtn]),
         ])
@@ -1597,6 +1757,13 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         GUIApp.applyPowerSetting()
         log(t("电源设置已更新：\(sender.state == .on ? "监控期间防止空闲休眠" : "允许空闲休眠")",
               "Power setting updated: \(sender.state == .on ? "prevent idle sleep" : "allow idle sleep")"))
+    }
+
+    @objc private func guardChanged(_ sender: NSButton) {
+        Settings.shared.guardEnabled = sender.state == .on
+        StatusUI.current?.monitor?.requestCheckNow()   // 让守护在下一轮立即按新设置生效
+        log(t("后台守护已\(sender.state == .on ? "开启" : "关闭")",
+              "Background guard \(sender.state == .on ? "enabled" : "disabled")"))
     }
 
     private func updateNearEnabled() {
@@ -2130,6 +2297,15 @@ final class Monitor {
     private var queueGoneSince: Date?         // 首次看到“排队页面消失”的时间（2 秒复检）
     private var fastModeLogged = false        // 是否已记录「临近加速」
     private(set) var lastCheckAt: Date?       // 最近一轮检查时间（界面展示用）
+    // —— 后台守护（v1.2，见 guardPoll）——
+    private var abortNotified = false            // 本次排队是否已提示「排队已中止」弹窗
+    private var guardWindowID: CGWindowID = 0     // 最近一轮找到的游戏窗口
+    private var guardGamePID: pid_t = 0           // 游戏进程（读取挂起计数用）
+    private var guardAlertAt: Date?              // 最近一次「已被系统挂起」报警的时间（中止提醒据此避免二次响铃）
+    private var guardEpisode = GuardEpisode()    // 当前这段「不在当前桌面」时间内已经提醒过什么
+    private var captureFailStreak = 0            // 截图连续失败次数（用来压低刷屏日志）
+    /// 供主线程读的守护快照（hidden = 窗口不可见且在排队，suspended = 已被系统挂起）
+    private let guardState = OSAllocatedUnfairLock<(hidden: Bool, suspended: Bool)>(initialState: (false, false))
 
     init(opts: Options, gui: Bool = false) {
         self.opts = opts
@@ -2156,7 +2332,11 @@ final class Monitor {
         let actual = effectiveInterval()
         let speed = actual < base ? t(" · 加速 \(actual)s", " · fast \(actual)s") : ""
         let last = lastCheckAt.map { logFormatter.string(from: $0) } ?? "—"
-        return t("每 \(base) 秒检查\(speed) · 上次 \(last)", "every \(base)s\(speed) · last \(last)")
+        let g = guardState.withLock { $0 }
+        var guardText = ""
+        if g.suspended { guardText = t(" · 游戏已被系统挂起 ⚠️", " · game suspended by macOS ⚠️") }
+        else if g.hidden { guardText = t(" · 游戏不在当前桌面", " · game off the current desktop") }
+        return t("每 \(base) 秒检查\(speed) · 上次 \(last)", "every \(base)s\(speed) · last \(last)") + guardText
     }
 
     func run() async {
@@ -2205,9 +2385,11 @@ final class Monitor {
     /// 可被「立即检查」打断的睡眠；返回是否被打断
     /// 用单调时钟算「还差多久到点」，而不是每轮固定减 0.25：
     /// 后者会因调度开销累积漂移（实测设 30 秒实际 35 秒，设 180 秒实际 213 秒）。
+    /// 睡眠期间每 2 秒做一次后台守护轮询（只读系统状态，见 guardPoll）。
     @discardableResult
     private func sleepInterruptible(_ sec: TimeInterval) async -> Bool {
         let deadline = ContinuousClock.now.advanced(by: .milliseconds(Int(sec * 1000)))
+        var sincePoll = ContinuousClock.Duration.seconds(10)   // 刚进入睡眠时先轮询一次
         while true {
             let now = checkNowFlag.withLock { state -> Bool in
                 let v = state
@@ -2217,8 +2399,68 @@ final class Monitor {
             if now { return true }
             let remaining = ContinuousClock.now.duration(to: deadline)
             if remaining <= .zero { return false }
+            if sincePoll >= .seconds(2) {
+                await guardPoll()
+                sincePoll = .zero
+            }
             let slice = min(remaining, .milliseconds(250))
             try? await Task.sleep(for: slice)
+            sincePoll += slice
+        }
+    }
+
+    /// 后台守护轮询（排队期间每 2 秒一次）：只读「窗口是否在当前桌面 / 进程是否被挂起」，不改动任何窗口、不抢焦点。
+    /// 声音规则——一次事故只响一次：
+    /// · 窗口离开当前桌面满 20 秒 → 静音横幅一次（还没出事，不发声）；
+    /// · 真的被系统挂起 → 按用户的提醒方式响一次，之后不重复（见 GuardEpisode）；
+    /// · 窗口回到当前桌面并恢复运行 → 清零，并收掉还挂着的「已被系统挂起」弹窗。
+    private func guardPoll() async {
+        guard Settings.shared.guardEnabled, seenQueue, !notified, !dormant, !confirming,
+              guardWindowID != 0, guardGamePID != 0 else {
+            let was = guardState.withLock { $0 }
+            _ = guardState.withLock { $0 = (false, false) }
+            if was != (false, false) { await MainActor.run { MainWindow.shared.refreshDetail() } }
+            return
+        }
+        let was = guardState.withLock { $0 }
+        let visible = windowIsOnScreen(guardWindowID)
+        // 挂起与否每次都读，不和「窗口可见」绑定：万一系统在窗口仍在屏时挂起它，同样要立刻报
+        let suspended = (taskSuspendCount(pid: guardGamePID) ?? 0) > 0
+        let event = guardEpisode.poll(visible: visible, suspended: suspended, now: .now)
+        _ = guardState.withLock { $0 = (!visible, suspended) }
+        if was != (!visible, suspended) { await MainActor.run { MainWindow.shared.refreshDetail() } }
+        if ProcessInfo.processInfo.environment["ZZZ_GUARD_DEBUG"] == "1" {
+            // 排查守护问题用的逐次轮询日志（默认关闭）
+            log("🧪 guardPoll visible=\(visible) suspended=\(suspended) hidden=\(guardEpisode.hiddenSince.map { Double($0.duration(to: .now).components.seconds) } ?? 0)s invisibleNotified=\(guardEpisode.invisibleNotified) suspendedNotified=\(guardEpisode.suspendedNotified) → \(event)")
+        }
+        let tail = lastCount.map { t("（最后：前方 \($0) 位）", " (last seen: \($0) ahead)") } ?? ""
+        switch event {
+        case .none:
+            break
+        case .suspended:
+            guardAlertAt = Date()
+            log(t("⛔ 后台守护：游戏已被 macOS 挂起，排队即将中断\(tail)——把游戏窗口切回当前桌面可立即恢复运行（本次只提醒这一次）",
+                  "⛔ Guard: macOS has suspended the game; the queue is about to abort\(tail) — bring its window back to the current desktop to resume (alerted once for this episode)"))
+                await MainActor.run {
+                    deliverNotification(title: t("云·绝区零 已被系统挂起 ⛔", "ZZZ Cloud · Suspended by macOS ⛔"),
+                                        message: t("游戏窗口不在当前桌面，已被 macOS 挂起，排队即将中断。尽快点 Dock 上的「云·绝区零」切回来，越快越可能保住排队。",
+                                                   "The game window is off the current desktop and macOS has suspended it; the queue is about to abort. Click “ZZZ Cloud” in the Dock to switch back as soon as possible.") + tail)
+                }
+        case .invisible:
+            // 还没被挂起：离开桌面满 20 秒静音提示一次（只有画面，不弹窗、不发声）
+            log(t("⚠️ 后台守护：游戏窗口离开当前桌面已 20 秒 → 约 1 分钟后 macOS 会挂起它（已静音提示一次）",
+                  "⚠️ Guard: the game window has been off the current desktop for 20s → macOS will suspend it in ~1 min (silent heads-up shown once)"))
+                await MainActor.run {
+                    showSilentBanner(title: t("云·绝区零 不在当前桌面 ⚠️", "ZZZ Cloud · Off the current desktop ⚠️"),
+                                     message: t("游戏窗口在其他桌面 / 全屏应用后面 / 已最小化，约 1 分钟后 macOS 会挂起它并中止排队。把它放回当前桌面即可，被其他窗口盖住没关系。",
+                                                "The game window is on another desktop / behind a full-screen app / minimized; macOS will suspend it in ~1 min and abort the queue. Bring it back to the current desktop — it is fine if other windows cover it."))
+                }
+        }
+        // 游戏回来了：挂着的「已被系统挂起」弹窗自动收掉，不用再点「知道了」
+        if was.suspended, visible, !suspended {
+            await MainActor.run {
+                SuccessAlert.shared.dismissIfTitle(hasPrefix: ["云·绝区零 已被系统挂起", "ZZZ Cloud · Suspended by macOS"])
+            }
         }
     }
 
@@ -2244,8 +2486,11 @@ final class Monitor {
             return try await SCScreenshotManager.captureImage(contentFilter: cachedSC!.filter, configuration: cfg)
         } catch {
             cachedSC = nil   // 窗口可能已关闭/变化，下轮重建
-            log(t("截图失败: \(error.localizedDescription)（请检查屏幕录制权限）",
-                        "Capture failed: \(error.localizedDescription) (check Screen Recording permission)"))
+            // 连续失败时只在第一次和之后每 6 次记一条，避免息屏 / 最小化期间每 10 秒刷两行
+            if captureFailStreak == 0 || (captureFailStreak + 1) % 6 == 0 {
+                log(t("截图失败: \(error.localizedDescription)（请检查屏幕录制权限）",
+                            "Capture failed: \(error.localizedDescription) (check Screen Recording permission)"))
+            }
             return nil
         }
     }
@@ -2288,22 +2533,27 @@ final class Monitor {
             seenQueue = false
             confirming = false
             nextDelayOverride = 10
+            // 窗口没了（游戏退出 / 关窗）：守护失去跟踪对象，整段后台状态作废
+            guardWindowID = 0
+            guardGamePID = 0
+            guardEpisode.reset()
             await ui?.update(status: t("未找到游戏窗口（每 10 秒重试）", "Game window not found (retrying every 10s)"),
                              detail: t("打开云·绝区零后自动开始；关键字「\(opts.windowFilter)」",
                                        "Starts automatically once the game is open; keyword \"\(opts.windowFilter)\""), symbol: "xmark.circle")
             return opts.once
         }
         let minimized = !win.isOnScreen
+        // 后台守护跟踪的就是这个窗口 / 进程（窗口最小化或在别的桌面时也拿得到）
+        guardWindowID = win.id
+        guardGamePID = win.pid
         if minimized {
-            // 最小化时不再放弃：云游戏串流通常仍在后台渲染，SC 可能抓到实时画面；
-            // 若只抓到最后画面（静帧），状态会停留在旧值且不会误报，但也无法感知完成——此时仍建议取消最小化
+            // 窗口不在当前 Space（其他桌面 / 别的应用全屏 / 最小化）。被同桌面的其他窗口盖住不算，不会走到这里。
+            // 后台画面仍可能抓到（静止帧时状态会停留在旧值、不会误报）；但 iOS 应用在 Mac 上
+            // 会因此被系统挂起、排队中止——提示与预警统一由后台守护负责（guardPoll），这里只记一条日志。
             if !minimizedWarned {
                 minimizedWarned = true
-                log(t("⚠️ 窗口已最小化：仍会尝试识别后台画面（云游戏串流通常在后台继续渲染；若长时间识别不到请取消最小化）",
-                        "⚠️ Window is minimized: still trying to capture the background surface (cloud streaming usually keeps rendering; un-minimize if nothing is detected)"))
-                notifyBanner(title: t("云绝区零监控", "ZZZ Queue Monitor"),
-                             message: t("游戏窗口已最小化——正在尝试后台识别；若长时间无识别结果请取消最小化",
-                                        "The game window is minimized — still trying to capture in the background; un-minimize if nothing is detected"))
+                log(t("⚠️ 游戏窗口不在当前桌面（其他桌面 / 全屏应用 / 最小化）",
+                      "⚠️ Game window is not on the current desktop (other desktop / full-screen app / minimized)"))
             }
             lastGray = nil
         } else {
@@ -2317,12 +2567,18 @@ final class Monitor {
         }
         guard let img = captured else {
             cachedSC = nil                 // 卡住的那次可能已失效，下轮重建过滤器
-            log(t("⚠️ 截图超时/失败（SCK 可能卡住）→ 已跳过本轮并重置捕获", "⚠️ Capture timed out/failed (SCK may be stuck) → skipped this round and reset capture"))
+            captureFailStreak += 1
             nextDelayOverride = 10
+            if captureFailStreak == 1 || captureFailStreak % 6 == 0 {
+                log(t("⚠️ 截图超时/失败（SCK 可能卡住）→ 已跳过本轮并重置捕获" + (captureFailStreak > 1 ? "（已连续失败 \(captureFailStreak) 次，仍每 10 秒重试）" : ""),
+                          "⚠️ Capture timed out/failed (SCK may be stuck) → skipped this round and reset capture" + (captureFailStreak > 1 ? " (\(captureFailStreak) in a row; still retrying every 10s)" : "")))
+            }
             await ui?.update(status: t("截图超时/失败，重试中", "Capture timed out or failed, retrying"),
                              detail: t("已自动跳过本轮，稍后重试", "Skipped this round, will retry"), symbol: "exclamationmark.triangle")
             return opts.once
         }
+        if captureFailStreak >= 6 { log(t("✅ 截图恢复（此前连续失败 \(captureFailStreak) 次）", "✅ Capture recovered (after \(captureFailStreak) failures)")) }
+        captureFailStreak = 0
         let captureMs = msSince(t0)
         let gray = grayBytes(img)
 
@@ -2376,6 +2632,12 @@ final class Monitor {
         switch state {
         case .queueing:
             if !seenQueue { layoutWarned = false }   // 新一次排队：允许再提示一次「读不到人数」
+            if !seenQueue {
+                // 新一次排队：中止提示与后台守护状态重新开始计
+                abortNotified = false
+                guardAlertAt = nil
+                guardEpisode.reset()
+            }
             lastETA = queueETA
             // 读不到人数时留一条可诊断的日志（只记一次）：下次 UI 再改版，直接从日志看原始 OCR
             if queueCount == nil, !layoutWarned {
@@ -2419,6 +2681,38 @@ final class Monitor {
             }
             log(t("🚶 排队中", "🚶 Queueing") + queueSummary(count: queueCount, eta: queueETA)
                 + t("｜画面: ", " | screen: ") + "\(preview(text))\(timing)")
+
+        case .queueAborted:
+            // 「游戏启动失败 / 排队已中止」弹窗：云游戏在后台被 macOS 挂起、心跳中断，服务器判排队失效。
+            // 这次排队已经结束——立刻提醒（带声音），清状态回到待命；用户重新排队后会重新开始跟踪。
+            confirming = false
+            confirmHits = 0
+            gameTextHits = 0
+            noQueueGameHits = 0
+            dormant = false
+            postQueueDeadline = nil
+            queueGoneSince = nil
+            if !abortNotified {
+                abortNotified = true
+                // 10 分钟内已经为同一次事故响过「已被系统挂起」→ 这次不再发声，只留一条静音横幅（一次事故只响一次）
+                let alreadyRung = guardAlertAt.map { Date().timeIntervalSince($0) < 600 } ?? false
+                let tail = lastCount.map { t("（最后：前方 \($0) 位）", " (last seen: \($0) ahead)") } ?? ""
+                log(t("🛑 排队已中止：识别到「游戏启动失败 / 排队已中止」弹窗 → 已提醒\(alreadyRung ? "（挂起时已响过铃，这次静音）" : "")。多为排队期间游戏窗口不在当前桌面、被 macOS 挂起所致。\(tail)",
+                          "🛑 Queue aborted: the “Launch failed / queue aborted” dialog was detected → alert sent\(alreadyRung ? " (silently — the suspension alert already rang)" : ""). Usually caused by the game window being off-screen and suspended by macOS. \(tail)"))
+                await MainActor.run {
+                    let title = t("云·绝区零 排队已中止 ⚠️", "ZZZ Cloud · Queue aborted ⚠️")
+                    let message = t("游戏提示「游戏启动失败 / 排队已中止」，需要重新排队。",
+                                    "The game shows “Launch failed / queue aborted” — please queue again.") + tail
+                    if alreadyRung { showSilentBanner(title: title, message: message) }
+                    else { deliverNotification(title: title, message: message) }
+                }
+            }
+            seenQueue = false
+            notified = false
+            nearNotified = false
+            nearLowHits = 0
+            fastModeLogged = false
+            networkNotified = false
 
         case .launcherHome:
             // 排队结束的瞬间，云流常会先闪一帧启动器主页，再切到游戏登录页。
@@ -2551,6 +2845,9 @@ final class Monitor {
         case .queueing:
             sym = "hourglass"
             statusText = t("排队中", "Queueing") + queueSummary(count: queueCount, eta: queueETA)
+        case .queueAborted:
+            sym = "exclamationmark.triangle"
+            statusText = t("排队已中止 ⚠️", "Queue aborted ⚠️")
         case .launcherHome:
             sym = "desktopcomputer"
             statusText = "\(state)"
@@ -2645,6 +2942,11 @@ func runNotifyDiag(ask: Bool) {
     print("=== 通知权限诊断 ===")
     print("Bundle ID: \(Bundle.main.bundleIdentifier ?? "nil")")
     print("Bundle 路径: \(Bundle.main.bundlePath)")
+    guard AppNotifications.isAvailable else {
+        print("⚠️ 当前是裸二进制（不在 .app 包内），通知中心不可用；请在应用包内运行：")
+        print("   /Applications/云绝区零排队监控.app/Contents/MacOS/zzz-monitor --diag-notify")
+        exit(2)
+    }
     let center = UNUserNotificationCenter.current()
     let sem = DispatchSemaphore(value: 0)
     var st: UNAuthorizationStatus = .notDetermined
@@ -2689,6 +2991,11 @@ enum SelfTest {
 
         print("\n[1/7] 系统环境")
         print("  macOS \(ProcessInfo.processInfo.operatingSystemVersionString)")
+        // 后台守护靠 task 挂起计数判断「游戏是否被系统挂起」，先确认这台机器上读得到
+        let selfSuspend = taskSuspendCount(pid: getpid())
+        let passSuspend = selfSuspend == 0
+        ok = ok && passSuspend
+        print("  \(passSuspend ? "✅" : "❌") 进程挂起计数可读（自身 = \(selfSuspend.map(String.init) ?? "nil")，后台守护依赖它）")
 
         print("\n[2/7] 屏幕录制权限")
         if CGPreflightScreenCaptureAccess() {
@@ -2707,6 +3014,12 @@ enum SelfTest {
              .queueing, "排队弹窗（新版 UI：前方 2025 人在排）"),
             ("正在排队 · 免费时长队列 · 前方 0 人 · 约等 3 分钟", .queueing, "排队弹窗（新版文案变体）"),
             ("排队失败，请稍后重试", .game, "排队失败（不算排队页面）"),
+            // v1.2：真实 OCR（2026-12-06 09:20 日志）——中止弹窗叠在启动器主页上，
+            // 旧版被主页的「不限时长 / 免费时长」误判成「排队中（预计 0 分钟）」，几小时都不报错。
+            ("全端支持-畅享PC画质 开通畅玩卡 不限时长 免费时长 600 分钟 游戏启动失败 排队已中止，后台排队或设备息屏可能导致网络断开，请确保排队期间应用处于打开状态。 好的 开始游戏",
+             .queueAborted, "排队已中止弹窗（叠在启动器主页上）"),
+            ("游戏启动失败 排队已中止 好的", .queueAborted, "排队已中止弹窗（OCR 截断）"),
+            ("游戏启动失败，请稍后重试", .game, "普通启动失败（没有「排队」字样，不算中止弹窗）"),
             ("全端支持·畅享PC画质 购买典藏计划 开通畅玩卡 不限时长 秒速开玩 免费时长 517 分钟 开始游戏",
              .launcherHome, "启动器主页"),
             ("点击进入游戏 适龄提示 16+ CADPA 点击登录 切换账号 CNPRODWin3.0.0_R17093596",
@@ -2851,6 +3164,7 @@ enum SelfTest {
             (true, false, .unreadable, qgNow.addingTimeInterval(-2), false, true),   // 黑屏也算
             (true, true, .game, nil, false, false),                            // 已提醒
             (false, false, .game, nil, false, false),                          // 没排过队
+            (true, false, .queueAborted, nil, false, false),                   // 中止弹窗走专门分支，不走「界面已变化」
         ]
         for c in qgCases {
             let r = queueGoneDecision(seenQueue: c.0, notified: c.1, state: c.2, since: c.3, now: qgNow)
@@ -2907,6 +3221,90 @@ enum SelfTest {
                   + (c.enabled ? "" : "（已关闭）") + (c.count == nil ? "（人数未知）" : ""))
         }
 
+        print("  —— 后台守护决策（排队中：被挂起立刻提醒、不看窗口可见性；离开桌面满 20 秒轻提示一次，各只一次）——")
+        let gdCases: [(name: String, queueing: Bool, enabled: Bool, visible: Bool, suspended: Bool,
+                       hidden: TimeInterval, invisibleNotified: Bool, suspendedNotified: Bool, want: GuardEvent)] = [
+            ("窗口在当前桌面且在运行 → 不提醒", true, true, true, false, 300, false, false, .none),
+            ("没在排队（启动器主页）→ 不提醒", false, true, false, false, 300, false, false, .none),
+            ("守护已关闭 → 不提醒", true, false, false, false, 300, false, false, .none),
+            ("刚离开桌面 5 秒 → 先不打扰", true, true, false, false, 5, false, false, .none),
+            ("离开桌面满 20 秒 → 轻提示一次", true, true, false, false, 20, false, false, .invisible),
+            ("已轻提示过 → 不重复", true, true, false, false, 40, true, false, .none),
+            ("已被系统挂起 → 立刻提醒", true, true, false, true, 12, false, false, .suspended),
+            ("被挂起时不受 20 秒门槛限制", true, true, false, true, 0, false, false, .suspended),
+            ("窗口仍在屏却被挂起（盖住 / 其他原因）→ 同样立刻提醒", true, true, true, true, 0, false, false, .suspended),
+            ("挂起已提醒过 → 不重复", true, true, false, true, 60, true, true, .none),
+        ]
+        for c in gdCases {
+            let got = guardDecision(queueing: c.queueing, enabled: c.enabled, visible: c.visible,
+                                    suspended: c.suspended, hiddenSeconds: c.hidden,
+                                    invisibleNotified: c.invisibleNotified,
+                                    suspendedNotified: c.suspendedNotified)
+            let pass = got == c.want
+            ok = ok && pass
+            print("  \(pass ? "✅" : "❌") 守护·\(c.name) → \(got)")
+        }
+
+        // 「只响一次」：按真实轮询序列验证 GuardEpisode（每 2 秒一轮）
+        let t0 = ContinuousClock.now
+        func at(_ sec: Double) -> ContinuousClock.Instant { t0.advanced(by: .milliseconds(Int(sec * 1000))) }
+        func count(_ target: GuardEvent, in events: [GuardEvent]) -> Int { events.filter { $0 == target }.count }
+        do {
+            // 1) 离开桌面 10 分钟、始终没被挂起：只在 20 秒那一轮静音提示 1 次
+            var ep = GuardEpisode()
+            let ev = stride(from: 0.0, through: 600, by: 2).map { ep.poll(visible: false, suspended: false, now: at($0)) }
+            let pass = count(.invisible, in: ev) == 1 && count(.suspended, in: ev) == 0 && ev[10] == .invisible
+            ok = ok && pass
+            print("  \(pass ? "✅" : "❌") 只响一次·离开桌面 10 分钟 → 静音提示 \(count(.invisible, in: ev)) 次（应为 1，且在第 20 秒）")
+        }
+        do {
+            // 2) 被挂起并持续 2 小时：报警恰好 1 次
+            var ep = GuardEpisode()
+            let ev = (0..<3600).map { ep.poll(visible: false, suspended: true, now: at(Double($0) * 2)) }
+            let pass = count(.suspended, in: ev) == 1 && ev[0] == .suspended && count(.invisible, in: ev) == 0
+            ok = ok && pass
+            print("  \(pass ? "✅" : "❌") 只响一次·持续挂起 2 小时 → 报警 \(count(.suspended, in: ev)) 次（应为 1）")
+        }
+        do {
+            // 3) 挂起 → 被系统短暂唤醒又挂起，来回 5 次，窗口始终没回来：总共只报 1 次
+            var ep = GuardEpisode()
+            var ev: [GuardEvent] = [], clock = 0.0
+            for _ in 0..<5 {
+                ev.append(ep.poll(visible: false, suspended: true, now: at(clock))); clock += 2
+                for _ in 0..<5 { ev.append(ep.poll(visible: false, suspended: false, now: at(clock))); clock += 2 }   // 醒着 10 秒
+                ev.append(ep.poll(visible: false, suspended: true, now: at(clock))); clock += 2
+            }
+            let pass = count(.suspended, in: ev) == 1
+            ok = ok && pass
+            print("  \(pass ? "✅" : "❌") 只响一次·挂起后醒来又挂起来回 5 次 → 报警 \(count(.suspended, in: ev)) 次（应为 1）")
+        }
+        do {
+            // 4) 回到桌面并恢复运行 → 清零；再离开又被挂起 → 再报 1 次（新的一段，应该提醒）
+            var ep = GuardEpisode()
+            var ev: [GuardEvent] = []
+            ev.append(ep.poll(visible: false, suspended: true, now: at(0)))
+            ev.append(ep.poll(visible: true, suspended: false, now: at(2)))     // 回来了
+            ev.append(ep.poll(visible: true, suspended: false, now: at(4)))
+            ev.append(ep.poll(visible: false, suspended: true, now: at(6)))     // 又走了
+            ev.append(ep.poll(visible: false, suspended: true, now: at(8)))
+            let pass = ev[0] == .suspended && ev[1] == .none && ev[2] == .none && ev[3] == .suspended && ev[4] == .none
+            ok = ok && pass
+            print("  \(pass ? "✅" : "❌") 只响一次·回来后再出事 → \(ev.map { "\($0)" }.joined(separator: "/"))（应为 suspended/none/none/suspended/none）")
+        }
+        do {
+            // 5) 窗口刚切回来但进程还没恢复（仍挂起）→ 不算清零，不会多响；真正恢复后才清零
+            var ep = GuardEpisode()
+            var ev: [GuardEvent] = []
+            ev.append(ep.poll(visible: false, suspended: true, now: at(0)))
+            ev.append(ep.poll(visible: true, suspended: true, now: at(2)))
+            ev.append(ep.poll(visible: false, suspended: true, now: at(4)))     // 抖了一下又不可见
+            ev.append(ep.poll(visible: true, suspended: false, now: at(6)))     // 真正恢复
+            ev.append(ep.poll(visible: false, suspended: true, now: at(8)))
+            let pass = ev[0] == .suspended && ev[1] == .none && ev[2] == .none && ev[3] == .none && ev[4] == .suspended
+            ok = ok && pass
+            print("  \(pass ? "✅" : "❌") 只响一次·刚回来还没恢复时不算清零 → \(ev.map { "\($0)" }.joined(separator: "/"))（应为 suspended/none/none/none/suspended）")
+        }
+
         print("\n[4/7] OCR 通路（真实排队截图）")
         let imgPath = opts.testImage ?? SelfTest.defaultTestImage()
         if let path = imgPath, let img = loadCGImage(path) {
@@ -2931,28 +3329,53 @@ enum SelfTest {
         print("\n[5/7] 目标窗口定位")
         if let w = findGameWindow(filter: opts.windowFilter) {
             print("  ✅ 命中: 「\(w.title)」 owner=\(w.owner) id=\(w.id) 在屏=\(w.isOnScreen) frame=\(Int(w.bounds.width))×\(Int(w.bounds.height))")
+            let suspend = taskSuspendCount(pid: w.pid)
+            let live = (suspend ?? 0) == 0
+            let passLive = live || !w.isOnScreen   // 可见却被挂起才算异常
+            ok = ok && passLive
+            print("  \(passLive ? "✅" : "❌") 后台守护：窗口在当前桌面=\(w.isOnScreen) · 进程挂起计数=\(suspend.map(String.init) ?? "读不到")\(live ? "" : "（已被 macOS 挂起：窗口不在当前桌面，约 1 分钟内排队会中止）")")
         } else {
             print("  ⚠️ 未找到匹配「\(opts.windowFilter)」的窗口（游戏没开就正常）。可见窗口: \(windowCandidatesSummary())")
         }
+        // 按编号查「是否在当前桌面」（后台守护每 2 秒用一次）：拿系统里真实窗口与系统的在屏列表交叉验证。
+        // 曾经这里恒为 true（按编号查询返回的是别的窗口），导致 20 秒预警永远不触发——端到端实测才发现。
+        let onTruth = Set(((CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? [])
+            .compactMap { $0[kCGWindowNumber as String] as? Int })
+        var wiOn = 0, wiOff = 0, wiBad = 0
+        for item in layer0Windows().prefix(80) {
+            guard let n = item[kCGWindowNumber as String] as? Int, n != 0 else { continue }
+            let truth = onTruth.contains(n)
+            if truth { wiOn += 1 } else { wiOff += 1 }
+            if windowIsOnScreen(CGWindowID(n)) != truth { wiBad += 1 }
+        }
+        let passWI = wiBad == 0 && wiOn + wiOff > 0
+        ok = ok && passWI
+        print("  \(passWI ? "✅" : "❌") 后台守护：按编号查「是否在当前桌面」与系统在屏列表一致（在屏 \(wiOn) 个 / 不在屏 \(wiOff) 个 / 不符 \(wiBad) 个）")
 
         print("\n[6/7] 系统通知通道")
-        var notifyStatus: UNAuthorizationStatus = .notDetermined
-        let sem = DispatchSemaphore(value: 0)
-        UNUserNotificationCenter.current().getNotificationSettings { s in
-            notifyStatus = s.authorizationStatus
-            sem.signal()
-        }
-        _ = sem.wait(timeout: .now() + 3)
-        switch notifyStatus {
-        case .authorized, .provisional:
-            print("  ✅ 应用通知权限：\(AppNotifications.describe(notifyStatus))（横幅可用）")
-        case .denied:
-            print("  ⚠️ 应用通知权限：已拒绝 → 横幅不可用；应用会自动改用弹窗提醒")
-            print("     系统设置 › 通知 ›「云绝区零排队监控」→ 允许通知")
-        case .notDetermined:
-            print("  ➖ 应用通知权限：尚未询问（GUI 启动时会请求一次）")
-        default:
-            print("  ⚠️ 应用通知权限：\(AppNotifications.describe(notifyStatus))")
+        if AppNotifications.isAvailable {
+            var notifyStatus: UNAuthorizationStatus = .notDetermined
+            let sem = DispatchSemaphore(value: 0)
+            UNUserNotificationCenter.current().getNotificationSettings { s in
+                notifyStatus = s.authorizationStatus
+                sem.signal()
+            }
+            _ = sem.wait(timeout: .now() + 3)
+            switch notifyStatus {
+            case .authorized, .provisional:
+                print("  ✅ 应用通知权限：\(AppNotifications.describe(notifyStatus))（横幅可用）")
+            case .denied:
+                print("  ⚠️ 应用通知权限：已拒绝 → 横幅不可用；应用会自动改用弹窗提醒")
+                print("     系统设置 › 通知 ›「云绝区零排队监控」→ 允许通知")
+            case .notDetermined:
+                print("  ➖ 应用通知权限：尚未询问（GUI 启动时会请求一次）")
+            default:
+                print("  ⚠️ 应用通知权限：\(AppNotifications.describe(notifyStatus))")
+            }
+        } else {
+            // 不在 .app 包内时访问通知中心会崩溃（macOS 27），自检不能因此跑不完
+            print("  ➖ 跳过：当前是裸二进制（不在 .app 包内），通知通道只在应用内可用")
+            print("     部署后请用应用菜单里的「测试提醒」验证（或 --ui-test）")
         }
         if opts.testNotify {
             let sent = sendNotification(title: "云绝区零监控 · 自检", message: "看到这条通知说明通知通道正常 ✅")
@@ -2985,6 +3408,7 @@ enum SelfTest {
         print("  临近提醒: \(Settings.shared.nearAlertEnabled ? "开（少于 \(Settings.shared.nearAlertCount) 位时提醒）" : "关")")
         print("  电源策略: \(Settings.shared.keepAwake ? "监控期间防止空闲休眠" : "允许空闲休眠")")
         print("  加速识别: \(Settings.shared.fastEnabled ? "开（少于 \(Settings.shared.fastThreshold) 位时每 \(Settings.shared.fastInterval) 秒）" : "关")")
+        print("  后台守护: \(Settings.shared.guardEnabled ? "开（排队时游戏在后台 / 被系统挂起会立即预警）" : "关")")
 
         print("\n自检结果: \(ok ? "通过 ✅" : "存在问题 ❌")")
         exit(ok ? 0 : 2)
