@@ -7,7 +7,10 @@ APP_NAME="${APP_NAME:-云绝区零排队监控}"
 DIST=dist
 # Bundle ID：优先环境变量 BUNDLE_ID，其次本地 .bundleid 文件（已被 .gitignore 忽略），
 # 最后使用中性默认值。本机 .bundleid 保留原标识，以便屏幕录制/通知授权继续有效。
-BUNDLE_ID="${BUNDLE_ID:-$(cat .bundleid 2>/dev/null || echo io.github.zzzqueue.monitor)}"
+# 本地 .bundleid 可能在仓库根目录（oss 的上一级）：两处都找，避免打包出错误的 Bundle ID
+# （Bundle ID 错了会导致屏幕录制/通知授权失效，还会多装一个看门狗标签）。
+LOCAL_BID="$(cat .bundleid 2>/dev/null || cat ../.bundleid 2>/dev/null || true)"
+BUNDLE_ID="${BUNDLE_ID:-${LOCAL_BID:-io.github.zzzqueue.monitor}}"
 echo "Bundle ID: $BUNDLE_ID"
 rm -rf "$DIST"
 mkdir -p "$DIST/stage"
@@ -47,8 +50,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundleDisplayName</key><string>${APP_NAME}</string>
     <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
     <key>CFBundleIdentifier</key><string>${BUNDLE_ID}</string>
-    <key>CFBundleVersion</key><string>1.2.3</string>
-    <key>CFBundleShortVersionString</key><string>1.2.3</string>
+    <key>CFBundleVersion</key><string>1.2.4</string>
+    <key>CFBundleShortVersionString</key><string>1.2.4</string>
     <key>CFBundleExecutable</key><string>zzz-monitor</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>

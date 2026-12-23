@@ -38,21 +38,22 @@ This tool stays deliberately modest: **it captures the game window in the backgr
   3. If OCR splits the label and the number into two items, a bounding-box fallback picks the number on the same row, right of the label;
   4. The estimated wait (`约等122分钟`) is read too — without being fooled by the launcher page's "free time 577 min" showing behind the popup. The status line shows `排队中（前方 1746 位 · 预计 96 分钟）`.
   - If nothing can be read, nothing is shown — only a raw-OCR line goes to the log for triage, **never a made-up number**; ties with different values are not guessed either.
-- **Queue-success alert**: only fires after confirming "queue popup is gone + the frame is a live video stream"; login-screen anchors (`点击进入游戏 / 点击登录 / 切换账号`) are confirmed the same way, so a static login screen never slips through.
+- **Queue-success / entering-game alert**: as soon as the queue popup disappears (login screen, launcher, network notice or loading frame) and a recheck confirms it, the app **fires the "queue finished — entering the game" alert**. Login-screen anchors (`点击进入游戏 / 切换账号 / 手机号注册 / 短信验证码`, …) produce "at the login screen"; if a network notice appears after the queue (网络异常 / 网络不稳定 / 重新登录, …) the alert names that phrase, so it is neither missed nor mistaken for still queueing. When no text is readable at all, it waits 4 s before confirming to avoid single-frame OCR glitches.
 - **Near-turn alert**: one extra alert when players ahead drops below a threshold (default 5, adjustable 1–99, can be disabled) — once per queue, confirmed by two consecutive low readings to avoid OCR misreads.
 - ⚡ **Auto speed-up**: when players ahead is below a threshold (default 10), polling switches to a faster interval (default 30 s). Both values adjustable; never slower than your base interval.
 - 🛡️ **Background guard (since v1.2)**: *ZZZ Cloud* is an iOS app. When its window leaves the current desktop (minimized / another desktop / behind a native full-screen app), macOS suspends it after about a minute and the queue aborts. While queueing, the guard sends one **silent** heads-up after the window has been away for 20 s, and alerts **the instant the process is suspended — in your chosen delivery style**. Exactly one audible alert per incident, even if macOS briefly wakes and re-suspends the game; the panel dismisses itself once the game is back; the "Launch failed / queue aborted" dialog is recognised as well (a silent heads-up only if that incident already rang the suspension alarm within 10 minutes). It can only warn — it **cannot stop** the suspension.
-- **Follow the game**: a LaunchAgent watchdog starts monitoring when the game launches and stops it when the game quits. Starts at login, virtually zero overhead.
-- **Low power, self-healing**: after a successful entry, all capture and OCR stop (zero overhead); capture pauses while the window is off the current desktop so nothing is wasted; single-instance guard; the watchdog self-checks every 15 s and relaunches monitoring if it dies, falling back to a direct launch if a stale LaunchServices record gets in the way.
-- 🧭 **Dashboard**: large status card (state + queue position + last check), scrolling live log, and quick actions — Check now / Test alert / Settings… / Open log file.
+- 🧩 **First-run game binding**: the first launch opens a "Bind 云·绝区零" guide — pick **云·绝区零 from the running apps** (not a process list), click "Detect & Bind", and the same capture + OCR path as monitoring verifies the game screen is readable. The list refreshes every 2 s, so installing the monitor before the game works too: launch the game and it pops to the top automatically. Binding matches by bundle ID / app path, so a renamed, updated or moved client still matches.
+- **Follow the game**: a LaunchAgent watchdog starts monitoring when the game launches and stops it when the game quits. Stopping uses both `NSRunningApplication.terminate()` and the real PIDs from `pgrep`: SIGTERM after 2 s if it hasn't quit, SIGKILL after 4 s; if the quit notification is ever missed, the 5-second sweep still stops it. Starts at login, virtually zero overhead.
+- **Low power, self-healing**: after a successful entry, all capture and OCR stop (zero overhead); capture pauses while the window is off the current desktop so nothing is wasted; single-instance guard; the watchdog sweeps every 5 s (relaunching about every 15 s if needed) and relaunches monitoring if it dies, falling back to a direct launch if a stale LaunchServices record gets in the way; stale watchdogs left by an older bundle ID are cleaned up automatically.
+- 🧭 **Dashboard**: large status card (state + queue position + last check), a binding status line, scrolling live log, and quick actions — Check now / Bind game… / Test alert / Settings… / Open log file.
 - 🌏 **Bilingual UI**: follows the system language (Chinese/English) and can be switched in Settings.
 - 🪶 **No third-party dependencies**: only system frameworks (ScreenCaptureKit / Vision / AppKit / UserNotifications), in a single Swift source file.
 
 ## Screenshots
 
-| Dashboard | Floating panel |
-|---|---|
-| ![Dashboard](docs/en/main.png) | ![Panel](docs/en/alert.png) |
+| Dashboard | First-run binding | Floating panel |
+|---|---|---|
+| ![Dashboard](docs/en/main.png) | ![Bind game](docs/en/binding.png) | ![Panel](docs/en/alert.png) |
 
 <details>
 <summary>Settings window</summary>
@@ -100,9 +101,10 @@ open "dist/云绝区零排队监控.app"
 
 ## First run
 
-1. The dashboard opens and the app asks for **Notifications** permission (optional; you can enable it later in Settings).
-2. Without **Screen Recording** permission the app opens the matching System Settings pane; tick the app and it restarts automatically.
-3. Launch *Zenless Zone Zero Cloud* and the watchdog starts monitoring (turn off "Follow the game" in Settings if you don't want that).
+1. The dashboard opens; on first use the **"Bind 云·绝区零" guide** appears — pick 云·绝区零 from running apps, then click "Detect & Bind". Installing the monitor before the game is fine: the list refreshes every 2 s and the game pops to the top once launched. You can also click "Later" and reopen it from "Bind game…" on the dashboard, menu bar or Settings.
+2. The app asks for **Notifications** permission (optional; you can enable it later in Settings).
+3. Without **Screen Recording** permission the app opens the matching System Settings pane; tick the app and it restarts automatically.
+4. Launch *Zenless Zone Zero Cloud* and the watchdog starts monitoring (turn off "Follow the game" in Settings if you don't want that); the monitor stops when the game quits.
 
 The menu-bar icon reflects the state: ⏳ queueing / 🎮 in game / ❓ window not found / 🔒 waiting for permission / ⚠️ error.
 
@@ -121,6 +123,7 @@ Menu-bar icon → Settings…:
 | **Notification permission** | Shows the current authorization; request it or jump to System Settings. If denied, the app falls back to a panel / self-drawn banner — never silent failure |
 | **Follow the game** | Game launches → monitoring starts; quits → monitoring stops (LaunchAgent watchdog, starts at login); turning it off unloads it |
 | **Prevent idle sleep** | On by default: the Mac won't idle-sleep while monitoring (closing the lid still sleeps). Turn off to save power |
+| **Game binding** | Shows the bound app; "Bind game…" reruns the first-run guide (pick from running apps + verify the screen) |
 | **Language** | Auto (follow system) / 中文 / English; click Restart in Settings to apply |
 
 Settings live in `~/Library/Preferences/com.sunwenzhe.zzzqueue.plist` (follows the Bundle ID) and are shared by the GUI and CLI. Log: `~/Library/Logs/云绝区零排队监控.log` (rotated at 4 MB).
@@ -140,21 +143,23 @@ Settings live in `~/Library/Preferences/com.sunwenzhe.zzzqueue.plist` (follows t
 ## How it works
 
 ```
-find window (title / process name contains "绝区零", or process belongs to the cloud game client)
+find window (title / process name contains "绝区零", or process belongs to the cloud game client, or the app bound by the user — bundle ID / path)
   → ScreenCaptureKit window capture (may be fully covered, never activated, reuses SCContentFilter across rounds)
   → Vision OCR (on-device, Chinese)
   → classify by keywords + structure: queueing / launcher home / game / login / queue aborted / unreadable
   → state machine:
        queueing: record count (semantic + geometric); near-turn alert at threshold; speed up when close
-       popup gone + frame keeps changing: fast confirmation (3 consecutive hits, within ~10 s)
-       login anchors (点击进入游戏 / 点击登录 / 切换账号) or consecutive animated frames → notify → sleep
+       queue popup gone: 2-second recheck (4 s when no text is readable) → "entering the game" alert
+         · login anchors (点击进入游戏 / 切换账号 / 手机号注册…) → "queue finished — at the login screen"
+         · network notice (网络异常 / 网络不稳定 / 重新登录…) → "queue finished, game shows a network alert", naming the phrase
+         · launcher / loading / black frame → "queue finished — entering the game"
+       in game → sleep, stop capture and OCR
        queue-aborted dialog: one alert in your delivery style → back to standby
-       launcher home: treated as queue cancelled, back to standby
        window off the current desktop: capture paused; background guard (read-only poll every 2 s) takes over
 ```
 
 - During confirmation the capture resolution is raised from 1920px to **2560px** so small login-screen text can be read.
-- Anti-false-positive: requires both "no queue text" and "the frame keeps changing" (cloud gaming is a video stream; the home page is static); OCR errors never trigger an alert.
+- Anti-false-positive: a vanished queue popup is only reported after rechecking (1 s for login/launcher/network notice, 4 s when no text is readable); if the queue screen is read again in between, the state resets immediately.
 - After a successful entry, **all capture and OCR stop** (zero overhead); if you queue again in the same session, press "Check now" to wake it up; restarting the game makes the watchdog start a fresh session.
 - Each log line carries timings: `截图 143ms · OCR 478ms`. Measured at 1920px: capture ~140 ms + OCR ~450 ms, once per 60 s → **~1% duty cycle**; ~160 MB resident memory, 0.0% average CPU.
 
@@ -168,6 +173,7 @@ find window (title / process name contains "绝区零", or process belongs to th
 ./zzz-monitor --diag-notify [--ask]           # inspect / request notification authorization
 ./zzz-monitor --ui-test                       # fire one real alert without touching the running instance
 ./zzz-monitor --ui-snapshot /tmp/ui           # render the UI off-screen to PNG (layout check)
+./zzz-monitor --bind-test [--bind-save]       # debug: list running apps and run the binding check (optionally save it)
 ./zzz-monitor --simulate-count 3 --once       # fake the queue count to test near-turn alert / speed-up
 ./zzz-monitor -i 30 -w 绝区零                 # custom interval / window keyword
 ```
@@ -179,9 +185,9 @@ find window (title / process name contains "绝区零", or process belongs to th
 - **OS versions**: compiled with macOS 14.0 as the minimum deployment target — the build machine's OS version is never baked into the binary. The current release passes the self-test and real-screenshot regression on macOS 27 (Apple Silicon). The Intel slice is built from the same source but was not tested on Intel hardware.
 - **System frameworks only**: ScreenCaptureKit, Vision, AppKit, UserNotifications, CoreGraphics; no third-party libraries, no background service, no network requests.
 - **Permissions reset by the system**: if a major OS update or a privacy-settings change revokes Screen Recording, the app notices on every round, opens the matching System Settings pane, and restarts itself once re-granted. If notifications are denied, it automatically falls back to a panel / self-drawn banner — never silent failure.
-- **Game redesigns or renames**: window and process matching covers the Chinese cloud name, the cloud bundle ID (`com.miHoYo.cloudgames.*`), the `CloudGame` executable and the English name. Count parsing is two-layered (semantic regexes + geometry), so most redesigns need no code change. For a complete overhaul, run `--ocr-dump` to see raw OCR and adjust the keyword tables at the top of `zzz_monitor.swift`.
+- **Game redesigns or renames**: window and process matching covers the bound app first (bundle ID / path), then the Chinese cloud name, the cloud bundle ID (`com.miHoYo.cloudgames.*`), the `CloudGame` executable and the English name. Login anchors now include miHoYo-account screen text (`手机号注册 / 短信验证码 / 登出账号 / 选择服务器 / 欢迎回来`, …). Count parsing is two-layered (semantic regexes + geometry), so most redesigns need no code change. For a complete overhaul, run `--ocr-dump` to see raw OCR and adjust the keyword tables at the top of `zzz_monitor.swift`.
 - **Fallbacks when system interfaces change**: suspension detection reads the system's process suspend count. Even if a future OS restricts that, the 20-second off-desktop heads-up and the "queue aborted" dialog alert keep working — only the instant suspension alarm would be lost. Watchdog install failures are logged; if the system Glass sound is unavailable, alerts fall back to the system beep.
-- **Watchdog & self-healing**: starts/stops with the game, re-checks every 15 s and relaunches a missing monitor, and sends a termination signal if the monitor ignores its quit request; the single-instance lock is released by the kernel on exit, so it cannot deadlock.
+- **Watchdog & self-healing**: starts/stops with the game; a 5-second sweep relaunches a missing monitor while the game runs and stops a leftover monitor after the game quits; stopping uses both `NSRunningApplication.terminate()` and real PIDs from `pgrep` (SIGTERM after 2 s, SIGKILL after 4 s); stale watchdogs from an older bundle ID are cleaned up; the single-instance lock is released by the kernel on exit, so it cannot deadlock.
 
 ## FAQ
 
@@ -192,19 +198,28 @@ Check Settings › Notification permission. System notifications are delivered u
 The app is single-instance: if it's already running, opening it again just brings the dashboard forward. If no process exists and it still won't open, it's usually a stale LaunchServices record — log out and back in, or run `lsregister -f` on the app. The watchdog also has a fallback: if monitoring is missing, one failed launch makes it bypass LS and launch directly.
 
 **Recognition fails right after an update / reinstall?**
-Hot-swapping the binary invalidates Screen Recording for the running instance (the log keeps saying "capture failed: TCC"). Restart monitoring after updating. The watchdog self-checks every 15 s and relaunches monitoring if it exits unexpectedly.
+Hot-swapping the binary invalidates Screen Recording for the running instance (the log keeps saying "capture failed: TCC"). Restart monitoring after updating. The watchdog sweeps every 5 s and relaunches monitoring if it exits unexpectedly.
 
 **A security prompt appears when opening manually?**
 The app is signed with the self-signed certificate `ZZZMonitorLocalSign` (login keychain, 10-year validity), so Screen Recording survives version updates. If a prompt shows up after copying the app via WeChat / cloud drive, right-click → Open once.
 
 **Will a game or system update break "follow" or recognition?**
-The watchdog does not rely on a fixed path: it matches the Chinese cloud name, the cloud bundle ID (`com.miHoYo.cloudgames.*`), the `CloudGame` executable, or the English cloud name — so renames and version bumps still match; when the window title switches to English it falls back to the process identity. Screen Recording / Notification permissions survive app updates thanks to stable signing.
+The watchdog does not rely on a fixed path: it matches the bound app first (bundle ID / path), then the Chinese cloud name, the cloud bundle ID (`com.miHoYo.cloudgames.*`), the `CloudGame` executable, or the English cloud name — so renames, bundle changes and version bumps still match; when the window title switches to English it falls back to the process identity. Screen Recording / Notification permissions survive app updates thanks to stable signing.
+
+**The game quit, but the monitor stayed open?**
+Fixed in v1.2.4: stopping used to call only `NSRunningApplication.terminate()`, and a bare monitor process launched directly by the watchdog is not in the LaunchServices list, so nothing was stopped. Now it also uses the real PIDs from `pgrep`, sends SIGTERM after 2 s and SIGKILL after 4 s if needed, and the 5-second sweep closes it even if the quit notification was missed. If it still happens after upgrading, check the log for `👋 检测到云绝区零退出` / `👋 自愈`.
+
+**No game in the list on first launch, or I installed the monitor before the game?**
+The binding list refreshes every 2 s: once 云·绝区零 is running it appears at the top (with a 🎮 icon) — select it and click "Detect & Bind". Binding actually captures and OCRs once to verify the screen; a black/loading screen (no text yet) can still be bound. Reopen the guide anytime via "Bind game…" on the dashboard, menu bar or Settings.
+
+**The queue ended but the game shows "network error" instead of the login screen?**
+You still get the "entering the game" alert: a vanished queue screen counts as your turn, and if a network phrase is readable (网络异常 / 网络不稳定 / 重新登录, …) the alert names it and asks you to check the game window and reconnect.
 
 **A game UI redesign broke recognition?**
 Run `./zzz-monitor --ocr-dump shot.png` (or `--capture-image` for a live window). It prints every OCR item with its bounding box, the classification, the count and the ETA — then adjust `queueKeywords / queueCountPatterns / payRowKeywords` at the top of `zzz_monitor.swift`. The parser itself is two-layered (semantic regexes + geometry): as long as the screen still says something like "players ahead / N in queue", most redesigns need no code change. If the popup is recognised but no count can be read, the log keeps a line: `⚠️ 排队弹窗已识别，但没读到人数（UI 可能改版）→ 原始 OCR：…`.
 
 **I clicked "Leave queue" in the game?**
-The app detects the return to the home page, logs it, and never misreports "entered the game".
+As soon as the queue popup disappears the app treats it as "queue finished" and fires one entering-the-game alert in your delivery style; the window is still on the launcher home if you didn't actually enter, and queueing again resumes normal recognition.
 
 **It says "云·绝区零 已被系统挂起" (suspended by the system)?**
 Click the game in the Dock right away — the sooner, the better the chance to save the queue; from now on keep the window on the current desktop while queueing (covered is fine). See [Where to keep the window](#where-to-keep-the-window-while-queueing).

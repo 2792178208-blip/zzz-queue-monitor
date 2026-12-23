@@ -115,8 +115,12 @@ func queueSignal(in text: String) -> Bool {
 /// **强游戏信号**：只出现在真正的游戏画面（登录页/游戏内），优先级高于启动器关键词。
 /// 依据《绝区零》登录页的真实稳定锚点：中下「点击进入游戏」按钮、登录弹窗「点击登录/切换账号」、
 /// 右上「适龄提示 16+」、底部版本号；「点击屏幕」兼容主机/移动端文案。
+/// 登录后/登录页的真实文字锚点；只放只有登录界面才会出现的短语，避免把启动器主页误判成游戏
+/// （「进入游戏」单独出现不算——排队弹窗自己的说明就写「进入游戏后将使用免费时长」）。
 let gameStrongKeywords = ["点击进入游戏", "点击进入", "点击登录", "切换账号", "健康游戏忠告",
-                          "米哈游通行证", "扫码登录", "点击屏幕"]
+                          "米哈游通行证", "扫码登录", "点击屏幕",
+                          "手机号注册", "短信验证码", "登出账号", "选择服务器", "选择账号",
+                          "欢迎回来", "验证码登录"]
 /// 启动器主页特征（排队弹窗背后的页面）
 let launcherKeywords = ["开始游戏", "畅玩卡", "典藏计划", "邦邦点", "免费时长", "全端支持", "充值", "立即开通"]
 /// 较弱的游戏画面特征（放在启动器之后判断，避免启动器底部的适龄提示误判）
@@ -124,7 +128,9 @@ let loginKeywords = ["登录", "登入", "适龄提示"]
 /// 进游戏前的网络提示：只匹配具体短语，避免启动器页脚的「网络文化经营许可证」误报
 let networkKeywords = ["网络异常", "网络连接失败", "网络连接超时", "网络错误", "网络不稳定",
                        "连接失败", "连接已断开", "连接超时", "重新连接",
-                       "登录超时", "排队失败", "排队已失效", "请检查网络", "无法连接"]
+                       "登录超时", "排队失败", "排队已失效", "请检查网络", "无法连接",
+                       "网络不佳", "网络较差", "网络连接中断", "连接中断", "与服务器断开",
+                       "重新登录", "掉线", "网络不可用", "网络请求失败", "服务器繁忙"]
 
 /// 命中网络提示时返回命中的短语（纯函数，可单测）
 func networkPrompt(in text: String) -> String? {
@@ -146,15 +152,30 @@ func queueAbortSignal(in text: String) -> Bool {
     return text.contains("后台排队") && text.contains("网络断开")
 }
 
+/// 排队界面消失后，该发哪一种「进入游戏」提醒（纯函数，可单测）
+enum QueueGoneAlertKind: Equatable {
+    case loginScreen          // 已读到登录页强特征（点击进入游戏 / 切换账号 / 手机号登录…）
+    case networkPrompt(String) // 排队结束但画面是网络提示（如「网络异常，请稍后重试」）
+    case changed              // 其他画面（启动器主页 / 加载 / 黑屏）
+}
+
+func queueGoneAlertKind(strongGame: Bool, networkHit: String?) -> QueueGoneAlertKind {
+    if strongGame { return .loginScreen }
+    if let h = networkHit, !h.isEmpty { return .networkPrompt(h) }
+    return .changed
+}
+
 /// 排队页面消失判定（纯函数，可单测）：
-/// 第一次看到非排队画面 → 2 秒后再确认；仍然非排队 → 立即弹窗。
+/// 第一次看到非排队画面 → 2 秒后再确认；仍然非排队 → 弹窗。
+/// 游戏/启动器/网络提示 1 秒即可确认；完全读不到文字（黑屏/加载帧）容易是 OCR 单帧瞬断，等 4 秒再确认。
 /// 这样既不会因单帧闪烁误报，也不会死等游戏画面。
 func queueGoneDecision(seenQueue: Bool, notified: Bool, state: ScreenState,
                        since: Date?, now: Date) -> (start: Bool, fire: Bool) {
     // 中止弹窗（.queueAborted）由专门分支提醒，不走「排队界面已变化」的通用路径
     guard seenQueue, !notified, state != .queueing, state != .queueAborted else { return (false, false) }
     guard let s = since else { return (true, false) }
-    return (false, now.timeIntervalSince(s) >= 1.0)
+    let need: TimeInterval = (state == .unreadable) ? 4.0 : 1.0
+    return (false, now.timeIntervalSince(s) >= need)
 }
 
 enum ScreenState: Equatable, CustomStringConvertible {
@@ -428,6 +449,52 @@ func layer0Windows() -> [[String: Any]] {
     return raw.filter { ($0[kCGWindowLayer as String] as? Int) == 0 }
 }
 
+/// 绑定信息是否匹配某个正在运行的应用（纯函数，可单测）。
+/// Bundle ID 或应用路径任一相同即可：客户端改名、版本更新、移动位置后仍能对上。
+func appMatchesBinding(name: String, bundleID: String?, bundlePath: String?,
+                       boundName: String, boundBundleID: String, boundPath: String) -> Bool {
+    if !boundBundleID.isEmpty, (bundleID ?? "") == boundBundleID { return true }
+    if !boundPath.isEmpty, let p = bundlePath, p == boundPath { return true }
+    return false
+}
+
+/// 正在运行的应用是否就是用户绑定的云·绝区零
+func isBoundGameApp(_ app: NSRunningApplication) -> Bool {
+    let s = Settings.shared
+    guard s.hasBinding else { return false }
+    return appMatchesBinding(name: app.localizedName ?? "", bundleID: app.bundleIdentifier,
+                             bundlePath: app.bundleURL?.path, boundName: s.boundGameName,
+                             boundBundleID: s.boundGameBundleID, boundPath: s.boundGamePath)
+}
+
+/// 窗口所属进程是否是绑定的游戏（绑定后精准定位用）
+func pidMatchesBoundGame(_ pid: pid_t) -> Bool {
+    guard pid > 0, let app = NSRunningApplication(processIdentifier: pid) else { return false }
+    return isBoundGameApp(app)
+}
+
+/// 找到某个进程的「主窗口」（绑定检测用：同进程可能有多个窗口，取最大且像样的那个）
+func primaryWindow(for pid: pid_t) -> GameWindow? {
+    var best: GameWindow?
+    var bestArea: CGFloat = 0
+    for w in layer0Windows() where (w[kCGWindowOwnerPID as String] as? Int) == Int(pid) {
+        let d = w[kCGWindowBounds as String] as? [String: Any] ?? [:]
+        func v(_ k: String) -> CGFloat { CGFloat((d[k] as? NSNumber)?.doubleValue ?? 0) }
+        let bounds = CGRect(x: v("X"), y: v("Y"), width: v("Width"), height: v("Height"))
+        guard bounds.width >= 160, bounds.height >= 120 else { continue }
+        let area = bounds.width * bounds.height
+        guard area > bestArea else { continue }
+        bestArea = area
+        best = GameWindow(id: CGWindowID(truncatingIfNeeded: (w[kCGWindowNumber as String] as? Int) ?? 0),
+                          title: w[kCGWindowName as String] as? String ?? "",
+                          owner: w[kCGWindowOwnerName as String] as? String ?? "",
+                          bounds: bounds,
+                          isOnScreen: (w[kCGWindowIsOnscreen as String] as? Bool) ?? false,
+                          pid: pid)
+    }
+    return best
+}
+
 func findGameWindow(filter: String) -> GameWindow? {
     let myPID = Int(getpid())
     var hits: [GameWindow] = []
@@ -441,7 +508,9 @@ func findGameWindow(filter: String) -> GameWindow? {
         // 兜底：客户端更新后窗口名可能变英文，但进程仍是 com.miHoYo.cloudgames.Nap
         let pid = pid_t((w[kCGWindowOwnerPID as String] as? Int) ?? 0)
         let fallbackMatch = (filter == "绝区零") && isCloudGameProcess(pid)
-        guard primaryMatch || fallbackMatch else { continue }
+        // 用户绑定的应用优先：即使客户端以后改名 / 换包名，也按绑定精确定位
+        let boundMatch = pidMatchesBoundGame(pid)
+        guard primaryMatch || fallbackMatch || boundMatch else { continue }
         let num = (w[kCGWindowNumber as String] as? Int) ?? 0
         let d = w[kCGWindowBounds as String] as? [String: Any] ?? [:]
         func v(_ k: String) -> CGFloat { CGFloat((d[k] as? NSNumber)?.doubleValue ?? 0) }
@@ -861,10 +930,39 @@ final class Settings {
         get { d.string(forKey: "app.language") ?? "auto" }
         set { d.set(newValue, forKey: "app.language") }
     }
+    // —— 游戏绑定（首次使用引导：从正在运行的应用里选择云·绝区零）——
+    /// 绑定的应用显示名（仅用于界面展示；匹配靠 Bundle ID / 路径）
+    var boundGameName: String {
+        get { d.string(forKey: "bind.game.name") ?? "" }
+        set { d.set(newValue, forKey: "bind.game.name") }
+    }
+    var boundGameBundleID: String {
+        get { d.string(forKey: "bind.game.bundleid") ?? "" }
+        set { d.set(newValue, forKey: "bind.game.bundleid") }
+    }
+    var boundGamePath: String {
+        get { d.string(forKey: "bind.game.path") ?? "" }
+        set { d.set(newValue, forKey: "bind.game.path") }
+    }
+    /// 用户完成绑定或明确点了「稍后再说」→ 不再自动弹出首次引导
+    var onboardDismissed: Bool {
+        get { d.bool(forKey: "bind.onboarded") }
+        set { d.set(newValue, forKey: "bind.onboarded") }
+    }
+    var hasBinding: Bool { !boundGameBundleID.isEmpty || !boundGamePath.isEmpty }
     var intervalEffective: Int {
         if let s = sessionInterval { return max(5, min(600, s)) }
         return max(15, min(300, storedInterval))
     }
+}
+
+/// 写入绑定信息（界面与调试命令共用）
+func saveGameBinding(name: String, bundleID: String, path: String) {
+    let s = Settings.shared
+    s.boundGameName = name
+    s.boundGameBundleID = bundleID
+    s.boundGamePath = path
+    s.onboardDismissed = true
 }
 
 /// 播放系统 Glass 音效（NSSound(named:) 找不到时按文件路径兜底，最后退回系统蜂鸣）
@@ -1126,6 +1224,21 @@ enum GameFollow {
     }
     static var isInstalled: Bool { FileManager.default.fileExists(atPath: plistURL.path) }
 
+    /// 历史版本/默认 Bundle ID 构建曾留下过别的标签的看门狗（例如 io.github.zzzqueue.monitor.watchdog）：
+    /// 它们会和当前版本同时拉起监控 / 互相关闭。安装时顺手把非当前标签的看门狗清理掉（移入废纸篓）。
+    static let staleLabels = ["io.github.zzzqueue.monitor.watchdog"]
+
+    static func cleanupStaleWatchdogs() {
+        for lbl in staleLabels where lbl != label {
+            let url = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/LaunchAgents/\(lbl).plist")
+            guard FileManager.default.fileExists(atPath: url.path) else { continue }
+            _ = launchctl(["bootout", "gui/\(getuid())/\(lbl)"])
+            try? FileManager.default.trashItem(at: url, resultingItemURL: nil)
+            log(t("🧹 已清理旧的看门狗（\(lbl)）", "🧹 Removed a stale watchdog (\(lbl))"))
+        }
+    }
+
     @discardableResult
     private static func launchctl(_ args: [String]) -> Bool {
         let p = Process()
@@ -1147,6 +1260,7 @@ enum GameFollow {
     }
 
     static func installIfNeeded() {
+        cleanupStaleWatchdogs()
         guard !isRunningFromReadOnlyLocation() else {
             log(t("⚠️ 正在从 DMG/只读位置运行，暂不安装联动看门狗；请先把应用拖入「应用程序」",
                   "⚠️ Running from a DMG/read-only location; watchdog not installed. Move the app to Applications first."))
@@ -1166,6 +1280,7 @@ enum GameFollow {
     }
 
     static func install() {
+        cleanupStaleWatchdogs()
         guard !isRunningFromReadOnlyLocation() else {
             log(t("⚠️ 正在从 DMG/只读位置运行，无法启用联动；请先把应用拖入「应用程序」",
                   "⚠️ Running from a DMG/read-only location; cannot enable follow-the-game. Move the app to Applications first."))
@@ -1256,22 +1371,41 @@ func captureWindowCore(_ win: GameWindow) async throws -> CGImage {
     return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
 }
 
-/// 用 pgrep 锚定检测监控进程是否存活（排除 --watchdog 自身）。
-/// 不能用 NSRunningApplication：LS 幽灵记录会让它误报「正在运行」。
-func monitorProcessAlive() -> Bool {
+/// 解析 pgrep 输出为 PID 列表（纯函数，可单测）
+func parsePIDs(_ output: String) -> [pid_t] {
+    output.split(whereSeparator: \.isNewline).compactMap { line in
+        let s = line.trimmingCharacters(in: .whitespaces)
+        guard let v = Int32(s), v > 2 else { return nil }   // 排除 1(launchd)/2(kernel_task)
+        return v
+    }
+}
+
+/// 找出所有正在运行的「监控」进程 PID（即主程序本体；--watchdog 自身不匹配该模式）。
+/// 不用 NSRunningApplication：LS 幽灵记录会让它误报「正在运行」/漏掉直接启动的进程。
+func monitorPIDs() -> [pid_t] {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
     p.arguments = ["-f", "MacOS/zzz-monitor$"]
     let pipe = Pipe()
     p.standardOutput = pipe
     p.standardError = FileHandle.nullDevice
-    do { try p.run() } catch { return false }
+    do { try p.run() } catch { return [] }
     let out = pipe.fileHandleForReading.readDataToEndOfFile()
     p.waitUntilExit()
-    guard p.terminationStatus == 0,
-          let s = String(data: out, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-          !s.isEmpty else { return false }
-    return true
+    guard p.terminationStatus == 0 else { return [] }
+    return parsePIDs(String(data: out, encoding: .utf8) ?? "")
+}
+
+func monitorProcessAlive() -> Bool { !monitorPIDs().isEmpty }
+
+/// 看门狗自愈动作（纯函数，可单测）：游戏开但监控没开 → 拉起；游戏已退且本次会话跟随过 → 关闭监控。
+/// `followed`: 当前这个监控实例是否是看门狗为游戏拉起的（或游戏运行时已在跑的）。
+/// 用户手动打开监控但游戏没开着时（followed = false），不能把用户刚打开的应用关掉。
+enum WatchdogAction: Equatable { case none, launch, quit }
+
+func watchdogAction(gameRunning: Bool, monitorAlive: Bool, followed: Bool) -> WatchdogAction {
+    if gameRunning { return monitorAlive ? .none : .launch }
+    return (followed && monitorAlive) ? .quit : .none
 }
 
 /// 看门狗模式（--watchdog，由 LaunchAgent 随登录拉起，KeepAlive 保活）
@@ -1281,9 +1415,11 @@ func runWatchdog() {
     //    这里只需要主 RunLoop 驱动 Timer 与 NSWorkspace 通知。
 
     func isGame(_ a: NSRunningApplication) -> Bool {
-        isGameAppName(a.localizedName ?? "", bundleID: a.bundleIdentifier,
-                      executableName: a.executableURL?.lastPathComponent ?? "")
+        if isBoundGameApp(a) { return true }   // 用户绑定的应用优先（改名 / 换包名也认）
+        return isGameAppName(a.localizedName ?? "", bundleID: a.bundleIdentifier,
+                             executableName: a.executableURL?.lastPathComponent ?? "")
     }
+    func gameRunning() -> Bool { NSWorkspace.shared.runningApplications.contains(where: isGame) }
     /// 直接运行可执行文件启动监控。
     /// LaunchServices 对本应用曾三次静默失败（幽灵记录/签名评估），一律绕过它。
     func launchMonitor() {
@@ -1296,24 +1432,49 @@ func runWatchdog() {
             log(t("❌ 启动监控失败: \(error.localizedDescription)", "❌ Failed to launch the monitor: \(error.localizedDescription)"))
         }
     }
+    /// 关闭监控：既用 NSRunningApplication.terminate()，也用 pgrep 拿到的真实 PID 兜底。
+    /// 之前只靠 runningApplications(withBundleIdentifier:)：以裸进程拉起的监控不在 LS 列表里，
+    /// 结果一个都关不掉、游戏退出后监控一直留着。现在两层都做，未响应 2 秒补 SIGTERM、4 秒补 SIGKILL。
     func quitMonitor() {
-        let apps = NSRunningApplication.runningApplications(withBundleIdentifier: appBundleID)
-        let pids = apps.map(\.processIdentifier)
-        for a in apps { a.terminate() }
-        // 兜底：App 若卡在阻塞调用里不响应退出请求，2 秒后补 SIGTERM，避免旧监控占着单实例锁不放
+        var pids = Set(monitorPIDs())
+        for a in NSRunningApplication.runningApplications(withBundleIdentifier: appBundleID)
+            where a.processIdentifier != getpid() {
+            pids.insert(a.processIdentifier)
+        }
+        guard !pids.isEmpty else {
+            log(t("👋 游戏退出：没有发现正在运行的监控进程", "👋 Game quit: no running monitor process found"))
+            return
+        }
+        let targets = Array(pids)
+        for pid in targets {
+            if let a = NSRunningApplication(processIdentifier: pid) { a.terminate() }
+            else { kill(pid, SIGTERM) }
+        }
+        log(t("👋 正在关闭监控（PID \(targets.map(String.init).joined(separator: ", "))）",
+              "👋 Stopping the monitor (PID \(targets.map(String.init).joined(separator: ", ")))"))
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-            for pid in pids where kill(pid, 0) == 0 {
+            for pid in targets where kill(pid, 0) == 0 {
                 kill(pid, SIGTERM)
                 log(t("⚠️ 监控未响应退出请求 → 已补发 SIGTERM（pid \(pid)）",
                       "⚠️ Monitor did not quit on request → sent SIGTERM (pid \(pid))"))
             }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                for pid in targets where kill(pid, 0) == 0 {
+                    kill(pid, SIGKILL)
+                    log(t("⚠️ 监控仍在运行 → 已强制结束（pid \(pid)）", "⚠️ Monitor still alive → SIGKILL (pid \(pid))"))
+                }
+            }
         }
     }
 
-    if NSWorkspace.shared.runningApplications.contains(where: isGame) {
+    /// 当前监控是否属于「跟随游戏」的会话：由看门狗拉起，或游戏运行时已经在跑
+    var followedMonitor = false
+    if gameRunning() {
         if monitorProcessAlive() {
+            followedMonitor = true
             log(t("👀 看门狗启动：云绝区零在运行，监控已运行 → 无需拉起", "👀 Watchdog: game is running and the monitor is alive → nothing to do"))
         } else {
+            followedMonitor = true
             log(t("👀 看门狗启动：云绝区零在运行，监控未运行 → 直接启动监控", "👀 Watchdog: game is running but the monitor is not → launching it"))
             launchMonitor()
         }
@@ -1324,31 +1485,47 @@ func runWatchdog() {
     center.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { note in
         guard let a = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
               isGame(a) else { return }
+        followedMonitor = true
         log(t("👀 检测到云绝区零启动 → 直接启动监控", "👀 Game launched → starting the monitor"))
-        launchMonitor()
+        if !monitorProcessAlive() { launchMonitor() }
     }
     center.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { note in
         guard let a = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
               isGame(a) else { return }
         log(t("👋 检测到云绝区零退出 → 同步关闭监控", "👋 Game quit → stopping the monitor"))
         quitMonitor()
+        followedMonitor = false
     }
-    // 自愈：游戏在运行但监控不在时，定期补拉起（直接启动，每 15 秒直到成功）。
+    // 自愈（每 5 秒）：
+    //   · 游戏在运行但监控不在 → 补拉起（每 15 秒提示一次，直到成功）；
+    //   · 游戏已退出但监控还在（退出通知偶尔漏掉 / 监控没响应退出请求）→ 补关闭。
     // 检测存活必须用 pgrep——幽灵 LS 记录会骗过 NSRunningApplication。
     var missingCycles = 0
-    Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { _ in
-        guard NSWorkspace.shared.runningApplications.contains(where: isGame) else {
-            missingCycles = 0
-            return
-        }
-        if monitorProcessAlive() {
-            missingCycles = 0
-            return
-        }
-        missingCycles += 1
-        log(t("👀 监控未在运行（游戏运行中）→ 直接启动监控（第 \(missingCycles) 次）",
+    var sinceLastLaunchTry = 0
+    Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { _ in
+        let running = gameRunning()
+        let alive = monitorProcessAlive()
+        switch watchdogAction(gameRunning: running, monitorAlive: alive, followed: followedMonitor) {
+        case .launch:
+            missingCycles += 1
+            sinceLastLaunchTry += 1
+            guard sinceLastLaunchTry >= 3 else { return }   // 约 15 秒试一次
+            sinceLastLaunchTry = 0
+            log(t("👀 监控未在运行（游戏运行中）→ 直接启动监控（第 \(missingCycles) 次）",
                   "👀 Monitor is not running while the game is → launching it (attempt \(missingCycles))"))
-        launchMonitor()
+            followedMonitor = true
+            launchMonitor()
+        case .quit:
+            log(t("👋 自愈：游戏已退出但监控仍在运行 → 关闭监控", "👋 Self-heal: game is gone but the monitor is still running → stopping it"))
+            quitMonitor()
+            followedMonitor = false
+            missingCycles = 0
+        case .none:
+            missingCycles = 0
+            sinceLastLaunchTry = 0
+            // 游戏在跑且监控在跑 → 视为跟随会话（之后游戏退出要同步关）；游戏不在 → 不跟踪
+            followedMonitor = running
+        }
     }
     RunLoop.main.run()   // 纯 RunLoop：驱动 Timer 与 NSWorkspace 通知，不注册为应用
 }
@@ -1422,6 +1599,468 @@ enum NotificationMock {
     }
 }
 
+// MARK: - 首次绑定（引导从「正在运行的应用」里选择云·绝区零）
+
+/// 绑定列表的一行：只来自常规图形应用（Dock 里看得到的），不是进程列表
+struct BindAppRow {
+    let name: String
+    let bundleID: String
+    let path: String
+    let pid: pid_t
+    let icon: NSImage?
+    let isGameLike: Bool
+}
+
+/// 列出可供选择的「正在运行的应用」
+func selectableRunningApps() -> [BindAppRow] {
+    let myPID = getpid()
+    let apps = NSWorkspace.shared.runningApplications.filter { a in
+        a.processIdentifier != myPID
+            && !a.isTerminated
+            && a.activationPolicy == .regular        // 只要常规图形应用（排除后台代理 / 系统守护）
+            && a.localizedName?.isEmpty == false
+            && a.bundleIdentifier != appBundleID
+    }
+    let rows = apps.map { a -> BindAppRow in
+        let name = a.localizedName ?? ""
+        let bid = a.bundleIdentifier ?? ""
+        let exe = a.executableURL?.lastPathComponent ?? ""
+        let gameLike = isGameAppName(name, bundleID: bid, executableName: exe)
+            || isCloudGameProcess(a.processIdentifier)
+        // 运行中的 iOS 封装应用其 bundleURL 可能指向临时目录（X/…/Wrapper/CloudGame.app），
+        // 优先用 LaunchServices 查到的安装位置（/Applications/云·绝区零.app）作为展示/保存路径。
+        let stablePath = bid.isEmpty ? nil : NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid)?.path
+        return BindAppRow(name: name, bundleID: bid, path: stablePath ?? a.bundleURL?.path ?? "",
+                          pid: a.processIdentifier, icon: a.icon, isGameLike: gameLike)
+    }
+    return rows.sorted { a, b in
+        if a.isGameLike != b.isGameLike { return a.isGameLike }   // 云·绝区零排最上面
+        return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+    }
+}
+
+/// 绑定检测结果（界面展示 + 调试命令共用）
+struct BindDetectOutcome {
+    let ok: Bool
+    let title: String
+    let detail: String
+}
+
+/// 用与后台监控相同的「截图 + Vision OCR」通路检测选中的应用：
+/// 1) 必须是云·绝区零（名称 / 包名 / 云端包名）；
+/// 2) 必须正在运行且有窗口；
+/// 3) 必须能读到画面（有屏幕录制权限）；能读到文字就报出当前画面类型，读不到也允许绑定但如实提示。
+func detectBoundGame(_ row: BindAppRow) async -> BindDetectOutcome {
+    let exe = URL(fileURLWithPath: row.path).lastPathComponent
+    let identity = row.isGameLike
+        || isGameAppName(row.name, bundleID: row.bundleID, executableName: exe)
+        || row.bundleID.lowercased().contains("cloudgames")
+    guard identity else {
+        return BindDetectOutcome(
+            ok: false,
+            title: t("「\(row.name)」不是云·绝区零", "\"\(row.name)\" is not ZZZ Cloud"),
+            detail: t("请从列表里选择名字带「云·绝区零」的应用；选其他软件时后台不会去抓它的画面。",
+                      "Pick the app named “云·绝区零”. Other apps are not captured by the monitor."))
+    }
+    guard let app = NSRunningApplication(processIdentifier: row.pid), !app.isTerminated else {
+        return BindDetectOutcome(
+            ok: false,
+            title: t("「\(row.name)」已经退出", "\"\(row.name)\" has quit"),
+            detail: t("重新打开它，等列表刷新后再点「检测并绑定」。",
+                      "Reopen it, wait for the list to refresh, then click “Detect & Bind” again."))
+    }
+    guard let win = primaryWindow(for: row.pid) else {
+        return BindDetectOutcome(
+            ok: false,
+            title: t("没有找到「\(row.name)」的窗口", "No window found for \"\(row.name)\""),
+            detail: t("请把游戏窗口打开并留在当前桌面（不要最小化、不要关窗），再点一次「检测并绑定」。",
+                      "Open the game window and keep it on the current desktop (not minimized, not closed), then try again."))
+    }
+    guard CGPreflightScreenCaptureAccess() else {
+        return BindDetectOutcome(
+            ok: false,
+            title: t("还没有「屏幕录制」权限", "Screen Recording permission is missing"),
+            detail: t("系统设置 › 隐私与安全性 › 屏幕录制 → 勾选「云绝区零排队监控」。授权后应用会自动重启，回来再点一次检测。",
+                      "System Settings › Privacy & Security › Screen Recording → enable “ZZZ Queue Monitor”. The app restarts automatically; try again afterwards."))
+    }
+    var img = await withTimeout(seconds: 12) { try? await captureWindowCore(win) }
+    if img == nil {
+        // 窗口刚出现 / 过滤器未就绪时容易首抓失败，稍等重试一次
+        try? await Task.sleep(for: .milliseconds(600))
+        img = await withTimeout(seconds: 12) { try? await captureWindowCore(win) }
+    }
+    guard let img else {
+        let why = win.isOnScreen
+            ? t("画面读取失败：请确认 系统设置 › 隐私与安全性 › 屏幕录制 已允许本应用，然后重试。",
+                "Could not read the screen: make sure Screen Recording is allowed for this app, then retry.")
+            : t("游戏窗口不在当前桌面（其他桌面 / 全屏应用遮住 / 已最小化）。把它切回当前桌面后再点检测。",
+                "The game window is not on the current desktop (other desktop / full-screen app / minimized). Bring it back and retry.")
+        return BindDetectOutcome(ok: false, title: t("没有读到「\(row.name)」的画面", "Could not capture \"\(row.name)\""), detail: why)
+    }
+    let ocr = recognizeTextWithTimeout(img)
+    let text = ocr?.text ?? ""
+    let state = classify(text)
+    if text.isEmpty || state == .unreadable {
+        return BindDetectOutcome(
+            ok: true,
+            title: t("已检测到「\(row.name)」的窗口，但暂时没有文字", "Found \"\(row.name)\" and captured it, but no text yet"),
+            detail: t("画面可能是黑屏 / 加载中 / 过场动画。可以完成绑定；等登录页或排队界面出现后会自动识别。",
+                      "The screen may be black or still loading. You can finish binding; the login or queue screen will be recognised once it appears."))
+    }
+    let what: String
+    switch state {
+    case .queueing:
+        let items = ocr?.observations ?? []
+        what = t("正在排队", "queueing") + queueSummary(count: extractQueueCount(items: items),
+                                                       eta: extractQueueETA(items: items))
+    case .game:
+        // 只有读到登录页强特征（点击进入游戏 / 切换账号 / 手机号登录…）才敢说是登录页；
+        // 其余「像游戏画面」的多数是加载/过渡，别给用户错误印象。
+        what = gameStrongKeywords.contains(where: text.contains)
+            ? t("游戏登录页 / 游戏内", "game login / in game")
+            : t("游戏画面（加载或过渡中）", "in-game screen (loading/transition)")
+    case .launcherHome:  what = t("云游戏启动器主页", "cloud game launcher")
+    case .queueAborted:  what = t("排队已中止弹窗", "queue-aborted dialog")
+    case .unreadable:    what = t("无可读文字", "no readable text")
+    }
+    return BindDetectOutcome(
+        ok: true,
+        title: t("已检测到游戏画面：\(what)", "Game screen detected: \(what)"),
+        detail: t("截图 \(img.width)×\(img.height) · OCR 识别成功。绑定后随游戏自动启动、退出自动关闭。",
+                  "Captured \(img.width)×\(img.height) · OCR succeeded. The monitor will start and stop with the game."))
+}
+
+@MainActor
+final class BindingWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate {
+    static let shared = BindingWindow()
+    /// 绑定成功后回调（GUI 里用于装看门狗、立即检查、刷新界面）
+    var onBound: (() -> Void)?
+    private var window: NSWindow?
+    private var rows: [BindAppRow] = []
+    private var tableView: NSTableView!
+    private var statusTitle: NSTextField!
+    private var statusDetail: NSTextField!
+    private var checkButton: NSButton!
+    private var refreshTimer: Timer?
+    private var checking = false
+    private var demoMode = false
+
+    /// 文档截图 / 布局检查用的示例应用（不展示本机真实软件列表）
+    private static let demoRows: [BindAppRow] = [
+        BindAppRow(name: "云·绝区零", bundleID: "com.miHoYo.cloudgames.Nap", path: "/Applications/云·绝区零.app",
+                   pid: 0, icon: NSImage(systemSymbolName: "gamecontroller.fill", accessibilityDescription: nil), isGameLike: true),
+        BindAppRow(name: "Safari 浏览器", bundleID: "com.apple.Safari", path: "/Applications/Safari.app",
+                   pid: 0, icon: NSImage(systemSymbolName: "safari", accessibilityDescription: nil), isGameLike: false),
+        BindAppRow(name: "访达", bundleID: "com.apple.finder", path: "/System/Library/CoreServices/Finder.app",
+                   pid: 0, icon: NSImage(systemSymbolName: "face.smiling", accessibilityDescription: nil), isGameLike: false),
+        BindAppRow(name: "微信", bundleID: "com.tencent.xinWeChat", path: "/Applications/WeChat.app",
+                   pid: 0, icon: NSImage(systemSymbolName: "message.fill", accessibilityDescription: nil), isGameLike: false),
+    ]
+
+    func show() {
+        if let w = window {
+            w.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            refreshList(userInitiated: false)
+            return
+        }
+        demoMode = false
+        let w = makeWindow()
+        window = w
+        w.center()
+        w.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        refreshList(userInitiated: false)
+        refreshTimer?.invalidate()
+        refreshTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, !self.checking else { return }
+                self.refreshList(userInitiated: false)
+            }
+        }
+    }
+
+    func closeWindow() {
+        refreshTimer?.invalidate()
+        refreshTimer = nil
+        window?.close()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        refreshTimer?.invalidate()
+        refreshTimer = nil
+        window = nil
+        checking = false
+    }
+
+    private func noteLabel(_ text: String, color: NSColor = .secondaryLabelColor) -> NSTextField {
+        let l = NSTextField(labelWithString: text)
+        l.font = .systemFont(ofSize: 11)
+        l.textColor = color
+        l.lineBreakMode = .byWordWrapping
+        l.preferredMaxLayoutWidth = 400
+        l.isSelectable = false
+        return l
+    }
+
+    private func makeWindow() -> NSWindow {
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 440),
+                         styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        w.title = t("绑定游戏 · 云绝区零排队监控", "Bind game · ZZZ Queue Monitor")
+        w.isReleasedWhenClosed = false
+        w.delegate = self
+        build(w.contentView!)
+        w.setContentSize(NSSize(width: 440, height: 430))
+        return w
+    }
+
+    private func build(_ root: NSView) {
+        let title = NSTextField(labelWithString: t("绑定云·绝区零", "Bind 云·绝区零"))
+        title.font = .systemFont(ofSize: 15, weight: .semibold)
+        let desc = noteLabel(t("首次使用：从下面「正在运行的应用」里选出云·绝区零，再点「检测并绑定」。列表每 2 秒自动刷新——如果先装了监控、还没装/没打开游戏，打开游戏后它会自动出现在最上面。",
+                               "First run: pick 云·绝区零 from the running apps below, then click “Detect & Bind”. The list refreshes every 2 seconds — if the game isn’t open yet, just launch it and it will appear at the top."))
+
+        tableView = NSTableView()
+        let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("app"))
+        col.resizingMask = .autoresizingMask
+        tableView.addTableColumn(col)
+        tableView.headerView = nil
+        tableView.rowHeight = 46
+        tableView.intercellSpacing = NSSize(width: 0, height: 0)
+        tableView.allowsEmptySelection = true
+        tableView.allowsMultipleSelection = false
+        tableView.usesAlternatingRowBackgroundColors = false
+        tableView.dataSource = self
+        tableView.delegate = self
+        tableView.doubleAction = #selector(checkTapped)
+        tableView.target = self
+        let scroll = NSScrollView()
+        scroll.documentView = tableView
+        scroll.hasVerticalScroller = true
+        scroll.borderType = .bezelBorder
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.heightAnchor.constraint(equalToConstant: 190).isActive = true
+        scroll.widthAnchor.constraint(equalToConstant: 400).isActive = true
+
+        statusTitle = NSTextField(labelWithString: t("尚未选择游戏", "No game selected yet"))
+        statusTitle.font = .systemFont(ofSize: 12, weight: .semibold)
+        statusTitle.lineBreakMode = .byWordWrapping
+        statusTitle.preferredMaxLayoutWidth = 400
+        statusDetail = noteLabel(t("从上面选一个应用，然后点「检测并绑定」。", "Pick an app above, then click “Detect & Bind”."))
+
+        let skipBtn = NSButton(title: t("稍后再说", "Later"), target: self, action: #selector(skipTapped))
+        skipBtn.bezelStyle = .rounded
+        let refreshBtn = NSButton(title: t("刷新列表", "Refresh"), target: self, action: #selector(refreshTapped))
+        refreshBtn.bezelStyle = .rounded
+        checkButton = NSButton(title: t("检测并绑定", "Detect & Bind"), target: self, action: #selector(checkTapped))
+        checkButton.bezelStyle = .rounded
+        checkButton.keyEquivalent = "\r"
+        let buttonRow = NSStackView(views: [skipBtn, NSView(), refreshBtn, checkButton])
+        buttonRow.orientation = .horizontal
+        buttonRow.spacing = 8
+        buttonRow.distribution = .fill
+        buttonRow.translatesAutoresizingMaskIntoConstraints = false
+        buttonRow.widthAnchor.constraint(equalToConstant: 400).isActive = true
+
+        var views: [NSView] = [title, desc]
+        let bundlePath = Bundle.main.bundlePath
+        let inAppsFolder = bundlePath.hasPrefix("/Applications/") || bundlePath.hasPrefix(NSHomeDirectory() + "/Applications/")
+        if !inAppsFolder {
+            views.append(noteLabel(t("提示：请先把本应用拖进「应用程序」文件夹再绑定，否则移动应用后「随游戏自动启动 / 退出」会指向旧位置。",
+                                     "Tip: move this app into Applications before binding — otherwise the auto start/stop link points to the old location."),
+                                   color: .systemOrange))
+        }
+        views += [scroll, statusTitle, statusDetail, buttonRow]
+        let stack = NSStackView(views: views)
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 9
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: root.topAnchor, constant: 16),
+            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
+            stack.trailingAnchor.constraint(lessThanOrEqualTo: root.trailingAnchor, constant: -20),
+            stack.bottomAnchor.constraint(lessThanOrEqualTo: root.bottomAnchor, constant: -14),
+        ])
+    }
+
+    // MARK: 列表
+
+    private func selectedRow() -> BindAppRow? {
+        let i = tableView.selectedRow
+        return (i >= 0 && i < rows.count) ? rows[i] : nil
+    }
+
+    private func selectFirstGameIfAny() {
+        if let i = rows.firstIndex(where: { $0.isGameLike }) {
+            tableView.selectRowIndexes(IndexSet(integer: i), byExtendingSelection: false)
+        }
+    }
+
+    private func refreshList(userInitiated: Bool) {
+        guard window != nil, !demoMode, !checking else { return }
+        let fresh = selectableRunningApps()
+        let sig = fresh.map { "\($0.bundleID)|\($0.pid)|\($0.name)" }.joined(separator: "§")
+        let old = rows.map { "\($0.bundleID)|\($0.pid)|\($0.name)" }.joined(separator: "§")
+        if sig != old {
+            let prev = selectedRow()?.bundleID
+            rows = fresh
+            tableView.reloadData()
+            if let prev, let i = rows.firstIndex(where: { $0.bundleID == prev }) {
+                tableView.selectRowIndexes(IndexSet(integer: i), byExtendingSelection: false)
+            } else {
+                selectFirstGameIfAny()
+            }
+            updateSelectionStatus()
+        } else if userInitiated {
+            updateSelectionStatus(force: true)
+        }
+    }
+
+    private func updateSelectionStatus(force: Bool = false) {
+        guard let st = statusTitle, let sd = statusDetail else { return }
+        if checking && !force { return }
+        st.textColor = .labelColor
+        if let r = selectedRow() {
+            if r.isGameLike {
+                st.stringValue = t("已选择：\(r.name)", "Selected: \(r.name)")
+                sd.stringValue = t("点「检测并绑定」截图并识别一次，确认能正常读到游戏画面。",
+                                   "Click “Detect & Bind” to capture and OCR once, verifying the game screen is readable.")
+            } else {
+                st.stringValue = t("已选择：\(r.name)（看起来不是云·绝区零）", "Selected: \(r.name) (not ZZZ Cloud)")
+                sd.stringValue = t("请改选名字带「云·绝区零」的应用（它排在列表最上面）。",
+                                   "Choose the app named “云·绝区零” (it is sorted to the top).")
+            }
+        } else if rows.contains(where: { $0.isGameLike }) {
+            st.stringValue = t("请选择云·绝区零", "Pick ZZZ Cloud")
+            sd.stringValue = t("在列表最上面，点一下选中，再点「检测并绑定」。",
+                               "It is at the top of the list — select it, then click “Detect & Bind”.")
+        } else {
+            st.stringValue = t("还没看到「云·绝区零」", "Cloud ZZZ is not running yet")
+            sd.stringValue = t("先在 Dock 里打开云·绝区零；它出现后会自动列在最上面，再选中并点「检测并绑定」。也可以稍后再说，主界面「绑定游戏…」里随时能再打开。",
+                               "Open 云·绝区零 from the Dock first; it will appear at the top automatically. You can also click Later and reopen this from “Bind game…” on the dashboard.")
+        }
+    }
+
+    // MARK: 列表代理
+
+    func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        guard row >= 0, row < rows.count else { return nil }
+        let r = rows[row]
+        let cell = NSTableCellView()
+        let iv = NSImageView()
+        iv.image = r.icon ?? NSImage(systemSymbolName: r.isGameLike ? "gamecontroller.fill" : "app.fill",
+                                    accessibilityDescription: nil)
+        iv.imageScaling = .scaleProportionallyUpOrDown
+        iv.translatesAutoresizingMaskIntoConstraints = false
+        let name = NSTextField(labelWithString: r.isGameLike ? "\(r.name)  \(t("（云游戏客户端）", "(cloud game client)"))" : r.name)
+        name.font = .systemFont(ofSize: 13, weight: r.isGameLike ? .semibold : .regular)
+        name.lineBreakMode = .byTruncatingTail
+        name.textColor = .labelColor
+        let sub = NSTextField(labelWithString: r.bundleID.isEmpty ? r.path : r.bundleID)
+        sub.font = .systemFont(ofSize: 10)
+        sub.textColor = .secondaryLabelColor
+        sub.lineBreakMode = .byTruncatingMiddle
+        let texts = NSStackView(views: [name, sub])
+        texts.orientation = .vertical
+        texts.alignment = .leading
+        texts.spacing = 1
+        texts.translatesAutoresizingMaskIntoConstraints = false
+        cell.addSubview(iv)
+        cell.addSubview(texts)
+        NSLayoutConstraint.activate([
+            iv.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 8),
+            iv.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
+            iv.widthAnchor.constraint(equalToConstant: 26),
+            iv.heightAnchor.constraint(equalToConstant: 26),
+            texts.leadingAnchor.constraint(equalTo: iv.trailingAnchor, constant: 8),
+            texts.trailingAnchor.constraint(lessThanOrEqualTo: cell.trailingAnchor, constant: -8),
+            texts.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
+        ])
+        return cell
+    }
+
+    func tableViewSelectionDidChange(_ notification: Notification) {
+        updateSelectionStatus()
+    }
+
+    // MARK: 动作
+
+    @objc private func refreshTapped() {
+        refreshList(userInitiated: true)
+    }
+
+    @objc private func skipTapped() {
+        Settings.shared.onboardDismissed = true
+        log(t("⏭️ 已跳过绑定；之后可在主界面「绑定游戏…」重新选择", "⏭️ Binding skipped; use “Bind game…” on the dashboard anytime"))
+        closeWindow()
+    }
+
+    @objc private func checkTapped() {
+        guard !checking, window != nil else { return }
+        guard let row = selectedRow() else {
+            statusTitle.stringValue = t("请先在列表里选择云·绝区零", "Select ZZZ Cloud in the list first")
+            statusTitle.textColor = .systemOrange
+            statusDetail.stringValue = t("点一下列表里最上面带游戏手柄图标的「云·绝区零」。",
+                                         "Click “云·绝区零” at the top of the list.")
+            return
+        }
+        checking = true
+        checkButton.isEnabled = false
+        statusTitle.textColor = .labelColor
+        statusTitle.stringValue = t("正在读取「\(row.name)」的画面…", "Reading the screen of \"\(row.name)\"…")
+        statusDetail.stringValue = t("使用与后台监控相同的后台截图 + OCR（不会把它切到前台）。",
+                                     "Uses the same background capture + OCR as monitoring (never brings it to the front).")
+        Task { @MainActor in
+            let result = await detectBoundGame(row)
+            self.checking = false
+            self.checkButton.isEnabled = true
+            if result.ok {
+                self.statusTitle.stringValue = "✅ " + result.title
+                self.statusTitle.textColor = .systemGreen
+                self.statusDetail.stringValue = result.detail
+                saveGameBinding(name: row.name, bundleID: row.bundleID, path: row.path)
+                log(t("🔗 已绑定「\(row.name)」：\(row.bundleID)（\(row.path)）→ 之后只跟随这个应用",
+                      "🔗 Bound to \"\(row.name)\": \(row.bundleID) (\(row.path)) → following this app only"))
+                log(t("   \(result.title)", "   \(result.title)"))
+                let cb = self.onBound
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                    if self.window != nil { self.closeWindow() }
+                    cb?()
+                }
+            } else {
+                self.statusTitle.stringValue = "❌ " + result.title
+                self.statusTitle.textColor = .systemRed
+                self.statusDetail.stringValue = result.detail
+                log(t("❌ 绑定检测没通过：\(result.title) — \(result.detail)", "❌ Binding check failed: \(result.title) — \(result.detail)"))
+            }
+        }
+    }
+
+    /// 离屏渲染（--ui-snapshot 用）：用示例列表，展示「已检测到游戏画面」的状态
+    func renderSnapshot(to path: String) {
+        demoMode = true
+        let w = makeWindow()
+        window = w
+        rows = Self.demoRows
+        tableView.reloadData()
+        tableView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+        updateSelectionStatus()
+        statusTitle.stringValue = t("✅ 已检测到游戏画面：正在排队", "✅ Game screen detected: queueing")
+        statusTitle.textColor = .systemGreen
+        statusDetail.stringValue = t("截图 1728×1080 · OCR 识别成功。绑定后随游戏自动启动、退出自动关闭。",
+                                     "Captured 1728×1080 · OCR succeeded. The monitor starts and stops with the game.")
+        w.contentView?.layoutSubtreeIfNeeded()
+        if let v = w.contentView { snapshotPNG(of: v, to: path) }
+        window = nil
+        rows = []
+        demoMode = false
+    }
+}
+
 // MARK: - 设置窗口
 
 @MainActor
@@ -1444,6 +2083,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     private var fastThresholdValue: NSTextField!
     private var fastIntervalValue: NSTextField!
     private var fastTextLabels: [NSTextField] = []
+    private var bindLabel: NSTextField!
 
     override init() {
         super.init()
@@ -1466,6 +2106,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         w.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         refreshAuth()
+        refreshBinding()
         AppNotifications.refresh()
     }
 
@@ -1506,12 +2147,25 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         l.textColor = AppNotifications.authorized ? .secondaryLabelColor : .systemOrange
     }
 
+    func refreshBinding() {
+        guard window != nil, let l = bindLabel else { return }
+        let s = Settings.shared
+        if s.hasBinding {
+            l.stringValue = t("已绑定：\(s.boundGameName)（\(s.boundGameBundleID)）", "Bound: \(s.boundGameName) (\(s.boundGameBundleID))")
+            l.textColor = .secondaryLabelColor
+        } else {
+            l.stringValue = t("尚未绑定（仍会自动匹配标题带「绝区零」的窗口）", "Not bound yet (still matches windows titled 绝区零)")
+            l.textColor = .systemOrange
+        }
+    }
+
     /// 离屏渲染设置窗口（--ui-snapshot 用，不显示到屏幕）
     func renderSnapshot(to path: String) {
         let w = makeWindow()
         window = w
         w.contentView?.layoutSubtreeIfNeeded()
         refreshAuth()
+        refreshBinding()
         w.contentView?.layoutSubtreeIfNeeded()
         if let v = w.contentView { snapshotPNG(of: v, to: path) }
         window = nil
@@ -1675,6 +2329,16 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         sysBtn.bezelStyle = .rounded
         sysBtn.controlSize = .small
 
+        bindLabel = NSTextField(labelWithString: "")
+        bindLabel.font = .systemFont(ofSize: 11)
+        bindLabel.lineBreakMode = .byWordWrapping
+        bindLabel.preferredMaxLayoutWidth = 260
+        let bindBtn = NSButton(title: t("绑定游戏…", "Bind game…"), target: self, action: #selector(bindTapped))
+        bindBtn.bezelStyle = .rounded
+        bindBtn.controlSize = .small
+        let bindRow = NSStackView(views: [bindLabel, bindBtn])
+        bindRow.spacing = 8
+
         let stack = NSStackView(views: [
             section(t("提醒方式", "Delivery")),
             styleSeg,
@@ -1703,6 +2367,10 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
             note(t("云·绝区零是 iOS 应用：排队时窗口一旦不在当前桌面（其他桌面 / 别的应用全屏 / 最小化），约 1 分钟后会被 macOS 挂起并中止排队，监控无法阻止。让游戏窗口留在你正在用的桌面上即可，被其他窗口完全盖住没关系；常切桌面可在程序坞把它「指定给 → 所有桌面」。",
                    "ZZZ Cloud is an iOS app: while queueing, as soon as its window leaves the current desktop (another desktop / a full-screen app / minimized), macOS suspends it within ~1 min and the queue aborts — the monitor cannot prevent that. Just keep the window on the desktop you are using; it may be fully covered by other windows. If you switch desktops a lot, set the game to All Desktops from its Dock icon.")),
             NSStackView(views: [tryBtn, note(t("用当前设置真实发一条提醒", "Fire one real alert with current settings"))]),
+            section(t("游戏绑定", "Game binding")),
+            bindRow,
+            note(t("从「正在运行的应用」里选云·绝区零并检测画面；绑定后按这个应用精确跟随（打开即启动、退出即关闭）。",
+                   "Pick 云·绝区零 from running apps and verify its screen; the monitor then follows exactly that app.")),
             NSStackView(views: [section(t("语言", "Language")), langSeg, restartBtn]),
         ])
         stack.orientation = .vertical
@@ -1718,7 +2386,10 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         ])
         updateNearEnabled()
         updateFastEnabled()
+        refreshBinding()
     }
+
+    @objc private func bindTapped() { BindingWindow.shared.show() }
 
     @objc private func styleChanged(_ sender: NSSegmentedControl) {
         let style = [NotifyStyle.banner, .alert, .both][sender.selectedSegment]
@@ -1854,6 +2525,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     private var statusTitle: NSTextField!
     private var statusDetail: NSTextField!
     private var authHint: NSTextField!
+    private var bindHint: NSTextField!
     private var logView: NSTextView!
 
     private var logFileURL: URL {
@@ -1883,6 +2555,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
         w.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         refreshAuthHint()
+        refreshBindingHint()
         logObserver = NotificationCenter.default.addObserver(
             forName: .monitorLogLine, object: nil, queue: .main) { [weak self] note in
             guard let self, let line = note.userInfo?["line"] as? String else { return }
@@ -1942,6 +2615,21 @@ final class MainWindow: NSObject, NSWindowDelegate {
         }
     }
 
+    /// 绑定状态行（已绑定 / 尚未绑定）
+    func refreshBindingHint() {
+        guard window != nil, let hint = bindHint else { return }
+        let s = Settings.shared
+        if s.hasBinding {
+            hint.stringValue = t("🎯 已绑定：\(s.boundGameName)（\(s.boundGameBundleID)）",
+                                 "🎯 Bound: \(s.boundGameName) (\(s.boundGameBundleID))")
+            hint.textColor = .secondaryLabelColor
+        } else {
+            hint.stringValue = t("🎯 还没绑定游戏：点「绑定游戏…」从正在运行的应用里选择云·绝区零",
+                                 "🎯 No game bound yet: click “Bind game…” and pick 云·绝区零 from running apps")
+            hint.textColor = .systemOrange
+        }
+    }
+
     /// 离屏渲染主界面（--ui-snapshot 用，不显示到屏幕）
     func renderSnapshot(to path: String) {
         let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 460),
@@ -1972,6 +2660,10 @@ final class MainWindow: NSObject, NSWindowDelegate {
                     detail: t("每 180 秒检查 · 加速 30s · 上次 20:04:41",
                               "every 180s · fast 30s · last 20:04:41"), symbol: "hourglass")
         refreshAuthHint()
+        authHint.isHidden = true   // 文档截图不展示本机通知授权状态
+        bindHint.stringValue = t("🎯 已绑定：云·绝区零（com.miHoYo.cloudgames.Nap）",
+                                 "🎯 Bound: 云·绝区零 (com.miHoYo.cloudgames.Nap)")
+        bindHint.textColor = .secondaryLabelColor
         w.contentView?.layoutSubtreeIfNeeded()
         if let v = w.contentView { snapshotPNG(of: v, to: path) }
         window = nil
@@ -2028,6 +2720,12 @@ final class MainWindow: NSObject, NSWindowDelegate {
         authHint.preferredMaxLayoutWidth = 440
         authHint.isHidden = true
 
+        bindHint = NSTextField(labelWithString: " ")
+        bindHint.font = .systemFont(ofSize: 10)
+        bindHint.textColor = .secondaryLabelColor
+        bindHint.lineBreakMode = .byWordWrapping
+        bindHint.preferredMaxLayoutWidth = 440
+
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
         scroll.borderType = .bezelBorder
@@ -2044,17 +2742,19 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
         let checkBtn = NSButton(title: t("立即检查", "Check now"), target: self, action: #selector(checkNowTapped))
         checkBtn.bezelStyle = .rounded
+        let bindBtn = NSButton(title: t("绑定游戏…", "Bind game…"), target: self, action: #selector(bindGameTapped))
+        bindBtn.bezelStyle = .rounded
         let testBtn = NSButton(title: t("测试提醒", "Test alert"), target: self, action: #selector(testNotifyTapped))
         testBtn.bezelStyle = .rounded
         let settingsBtn = NSButton(title: t("设置…", "Settings…"), target: self, action: #selector(settingsTapped))
         settingsBtn.bezelStyle = .rounded
         let logBtn = NSButton(title: t("打开日志文件", "Open log"), target: self, action: #selector(logFileTapped))
         logBtn.bezelStyle = .rounded
-        let buttons = NSStackView(views: [checkBtn, testBtn, settingsBtn, logBtn])
+        let buttons = NSStackView(views: [checkBtn, bindBtn, testBtn, settingsBtn, logBtn])
         buttons.orientation = .horizontal
-        buttons.spacing = 10
+        buttons.spacing = 8
 
-        let stack = NSStackView(views: [header, authHint, scroll, buttons])
+        let stack = NSStackView(views: [header, authHint, bindHint, scroll, buttons])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 14
@@ -2081,6 +2781,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
     }
 
     @objc private func settingsTapped() { SettingsWindow.shared.show() }
+
+    @objc private func bindGameTapped() { BindingWindow.shared.show() }
 
     @objc private func logFileTapped() { NSWorkspace.shared.open(logFileURL) }
 }
@@ -2119,6 +2821,10 @@ final class StatusUI: NSObject {
         main.target = self
         main.isEnabled = true
         menu.addItem(main)
+        let bind = NSMenuItem(title: t("绑定游戏…", "Bind game…"), action: #selector(bindGameTapped), keyEquivalent: "")
+        bind.target = self
+        bind.isEnabled = true
+        menu.addItem(bind)
         let check = NSMenuItem(title: t("立即检查", "Check now"), action: #selector(checkNowTapped), keyEquivalent: "r")
         check.target = self
         check.isEnabled = true
@@ -2159,6 +2865,10 @@ final class StatusUI: NSObject {
 
     @objc private func openSettingsTapped() {
         SettingsWindow.shared.show()
+    }
+
+    @objc private func bindGameTapped() {
+        BindingWindow.shared.show()
     }
 }
 
@@ -2257,6 +2967,15 @@ enum GUIApp {
         }
         // 通知权限要在应用已经可见/激活之后再请求，否则系统弹窗可能被吞掉
         AppNotifications.bootstrap()
+        // 绑定完成后的动作：装看门狗、立即检查一轮、刷新界面状态
+        BindingWindow.shared.onBound = {
+            if Settings.shared.followGame { GameFollow.installIfNeeded() }
+            StatusUI.current?.monitor?.requestCheckNow()
+            MainWindow.shared.refreshBindingHint()
+            SettingsWindow.shared.refreshBinding()
+            log(t("🎯 绑定完成：之后游戏打开自动启动监控，退出自动关闭",
+                  "🎯 Binding active: the monitor now starts and stops with the game"))
+        }
         // 用户去系统设置改过通知权限 → 回到应用时刷新状态与界面提示
         NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
@@ -2275,6 +2994,17 @@ enum GUIApp {
             deliverNotification(title: "云绝区零监控 · 测试", message: "这就是当前设置的提醒效果 ✅")
         }
         Task.detached { await monitor.run() }
+        // 首次使用：引导从「正在运行的应用」里选择云·绝区零并检测画面。
+        // 已绑定 / 用户点过「稍后再说」→ 不再自动弹（主界面与菜单里随时可重新打开）。
+        if !Settings.shared.hasBinding, !Settings.shared.onboardDismissed,
+           ProcessInfo.processInfo.environment["ZZZ_SKIP_BIND"] != "1",
+           ProcessInfo.processInfo.environment["ZZZ_NO_UI"] != "1" {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
+                BindingWindow.shared.show()
+                log(t("🧭 首次使用：已打开「绑定游戏」引导（从正在运行的应用里选择云·绝区零）",
+                      "🧭 First run: opened the Bind game guide (pick 云·绝区零 from running apps)"))
+            }
+        }
         app.run()
     }
 }
@@ -2433,6 +3163,10 @@ final class Monitor {
         }
         log(t("监控启动：每 \(Settings.shared.intervalEffective) 秒后台识别一次「\(opts.windowFilter)」窗口（不会把游戏带到前台）",
                   "Monitoring every \(Settings.shared.intervalEffective)s in the background (never brings the game to the front)"))
+        if Settings.shared.hasBinding {
+            log(t("🎯 绑定应用：\(Settings.shared.boundGameName)（\(Settings.shared.boundGameBundleID)）→ 只跟随并识别这个应用",
+                  "🎯 Bound app: \(Settings.shared.boundGameName) (\(Settings.shared.boundGameBundleID)) → following this app only"))
+        }
         if !gui { AppNotifications.loadStatusSync() }   // CLI 模式也读取真实授权状态，避免误判「横幅不可用」
         prewarmOCR()
         while true {
@@ -2686,7 +3420,8 @@ final class Monitor {
         let text = ocrResult?.text ?? ""
         let state = classify(text)
         let strongGame = state == .game && gameStrongKeywords.contains(where: text.contains)
-        // 通用触发：只要排队页面消失（变成登录页/启动器/网络提示/黑屏都算），2 秒复检后立即弹窗。
+        // 通用触发：只要排队页面消失（变成登录页 / 启动器 / 网络提示 / 黑屏都算），
+        // 复检确认后直接发「进入游戏」提醒——用户不用猜是不是排到了。
         let gone = queueGoneDecision(seenQueue: seenQueue, notified: notified, state: state,
                                      since: queueGoneSince, now: Date())
         if state == .queueing {
@@ -2699,12 +3434,35 @@ final class Monitor {
             notified = true
             queueGoneSince = nil
             let tail = lastCount.map { t("（最后：前方 \($0) 位）", " (last seen: \($0) ahead)") } ?? ""
-            let title = strongGame ? t("云·绝区零 排队结束 🎮", "ZZZ Cloud · Queue finished 🎮")
-                                   : t("云·绝区零 排队界面已变化 ⚠️", "ZZZ Cloud · Queue screen changed ⚠️")
-            let msg = strongGame ? t("排队界面已消失，正在进入游戏。", "The queue screen is gone — entering the game.")
-                                 : t("排队界面已消失，请查看游戏窗口。", "The queue screen is gone — please check the game window.")
+            let netHit = networkPrompt(in: text)
+            let kind = queueGoneAlertKind(strongGame: strongGame, networkHit: netHit)
+            let title: String
+            let msg: String
+            switch kind {
+            case .loginScreen:
+                title = t("云·绝区零 排队结束，已到登录界面 🎮", "ZZZ Cloud · Queue finished — at the login screen 🎮")
+                msg = t("排队界面已消失，已检测到游戏登录界面，快去登录吧！",
+                        "The queue screen is gone and the game login screen is detected — go log in!")
+            case .networkPrompt(let hit):
+                title = t("云·绝区零 排队结束，游戏提示网络异常 ⚠️", "ZZZ Cloud · Queue finished, but the game shows a network alert ⚠️")
+                msg = t("排队界面已消失（排队已结束），但画面出现「\(hit)」。请查看游戏窗口，通常重新连接即可进入游戏。",
+                        "The queue screen is gone (the queue finished), but the game shows \"\(hit)\". Check the game window — reconnecting usually takes you in.")
+            case .changed:
+                title = t("云·绝区零 排队结束，正在进入游戏 🎮", "ZZZ Cloud · Queue finished — entering the game 🎮")
+                msg = t("已检测不到排队界面（排队已结束），正在进入游戏，请查看游戏窗口。",
+                        "The queue screen is no longer detected (the queue finished) — entering the game; check the game window.")
+            }
             await MainActor.run { deliverNotification(title: title, message: msg + tail) }
-            log(t("🔔 排队页面已变化，已弹窗提醒", "🔔 Queue screen changed — alert sent"))
+            let why: String
+            switch kind {
+            case .loginScreen: why = "登录界面"
+            case .networkPrompt(let hit): why = "网络提示：\(hit)"
+            case .changed: why = "画面变化"
+            }
+            log(t("🔔 排队界面消失 → 已发「进入游戏」提醒（\(why)）",
+                  "🔔 Queue screen gone → sent “entering the game” alert (\(why))"))
+        } else if queueGoneSince != nil, state != .queueing, state != .queueAborted {
+            nextDelayOverride = 2   // 还没到判定时间（如读不到文字需 4 秒）→ 保持 2 秒一轮复检
         }
 
         // 排队页仍在时的网络提示（早于页面消失的报错，单独提示一次）
@@ -3025,6 +3783,7 @@ func runUISnapshot(to dir: String) {
     try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
     SettingsWindow.shared.renderSnapshot(to: dir + "/settings.png")
     MainWindow.shared.renderSnapshot(to: dir + "/main.png")
+    BindingWindow.shared.renderSnapshot(to: dir + "/binding.png")
     SuccessAlert.shared.renderSnapshot(to: dir + "/alert.png")
     BannerAlert.shared.renderSnapshot(to: dir + "/banner.png")
     print("界面快照完成 → \(dir)")
@@ -3083,6 +3842,30 @@ func runNotifyDiag(ask: Bool) {
     print("请求后状态: \(AppNotifications.describe(st2))（rawValue \(st2.rawValue)）")
 }
 
+/// 调试：列出正在运行的应用并对云·绝区零跑一遍与界面相同的绑定检测。
+/// `save` 为 true 时把检测通过的绑定写入设置（用于命令行/自动化验证首次绑定流程）。
+func runBindTest(save: Bool) async {
+    print("=== 绑定检测（与界面「检测并绑定」同一通路）===")
+    let rows = selectableRunningApps()
+    print("正在运行的应用（共 \(rows.count) 个；云·绝区零排最前）：")
+    for r in rows.prefix(15) {
+        print("  \(r.isGameLike ? "🎮" : "·") \(r.name)  [\(r.bundleID)]")
+    }
+    guard let target = rows.first(where: { $0.isGameLike }) else {
+        print("❌ 列表里没有云·绝区零：请先打开游戏（给它 1~2 秒出现窗口）再运行")
+        exit(2)
+    }
+    let result = await detectBoundGame(target)
+    print("选中：\(target.name)  \(target.bundleID)  \(target.path)")
+    print("\(result.ok ? "✅" : "❌") \(result.title)")
+    print("   \(result.detail)")
+    if result.ok, save {
+        saveGameBinding(name: target.name, bundleID: target.bundleID, path: target.path)
+        print("💾 已写入绑定：\(target.name)（\(target.bundleID)）→ \(target.path)")
+    }
+    exit(result.ok ? 0 : 2)
+}
+
 // MARK: - 自检
 
 enum SelfTest {
@@ -3137,6 +3920,9 @@ enum SelfTest {
             ("全端支持 开始游戏 畅玩卡 点击进入游戏 适龄提示",
              .game, "登录页与启动器词共存 → 判游戏"),
             ("点击进入 适龄提示：适合16周岁以上玩家 使用当前账号登入", .game, "游戏登录界面"),
+            ("手机号注册/登录 短信验证码 已同意《用户协议》和《隐私政策》 进入游戏", .game, "米游社账号登录页"),
+            ("点击屏幕开始 已登录账号 登出账号 选择服务器", .game, "登录后的选择服务器页"),
+            ("网络异常 请检查网络后重试 确定", .game, "排队结束后的网络提示（不算排队）"),
             ("", .unreadable, "空白/加载中"),
         ]
         for (text, expected, name) in cases {
@@ -3276,7 +4062,8 @@ enum SelfTest {
             (true, false, .queueing, nil, false, false),                       // 还在排队
             (true, false, .game, nil, true, false),                            // 第一次消失 → 等 2 秒
             (true, false, .launcherHome, qgNow.addingTimeInterval(-2), false, true), // 复检仍消失 → 弹
-            (true, false, .unreadable, qgNow.addingTimeInterval(-2), false, true),   // 黑屏也算
+            (true, false, .unreadable, qgNow.addingTimeInterval(-2), false, false),  // 黑屏只 2 秒不够：防 OCR 单帧瞬断
+            (true, false, .unreadable, qgNow.addingTimeInterval(-5), false, true),   // 连续 4 秒读不到 → 弹
             (true, true, .game, nil, false, false),                            // 已提醒
             (false, false, .game, nil, false, false),                          // 没排过队
             (true, false, .queueAborted, nil, false, false),                   // 中止弹窗走专门分支，不走「界面已变化」
@@ -3293,6 +4080,8 @@ enum SelfTest {
             ("网络异常，正在重新连接…", true),
             ("连接已断开，请检查网络", true),
             ("排队失败：云服务器资源不足", true),
+            ("网络不佳，请切换网络后重试", true),
+            ("与服务器断开连接，请重新登录", true),
             ("网络文化经营许可证 沪网文〔2024〕", false),
             ("点击进入游戏 适龄提示", false),
         ]
@@ -3301,6 +4090,19 @@ enum SelfTest {
             let pass = got == c.1
             ok = ok && pass
             print("  \(pass ? "✅" : "❌") 网络提示·\(c.0.prefix(14)) → \(got ? "命中" : "不命中")")
+        }
+
+        print("  —— 排队界面消失后发哪种「进入游戏」提醒 ——")
+        let qaCases: [(Bool, String?, QueueGoneAlertKind)] = [
+            (true, nil, .loginScreen),                         // 读到登录页强特征
+            (false, "网络异常", .networkPrompt("网络异常")),      // 排队结束但弹出网络提示 → 照样提醒进入游戏
+            (false, nil, .changed),                            // 启动器 / 加载 / 黑屏 → 提示正在进入游戏
+        ]
+        for c in qaCases {
+            let got = queueGoneAlertKind(strongGame: c.0, networkHit: c.1)
+            let pass = got == c.2
+            ok = ok && pass
+            print("  \(pass ? "✅" : "❌") 排队结束提醒·登录特征=\(c.0) 网络提示=\(c.1 ?? "无") → \(got)")
         }
 
         print("  —— 排队后观察期（防瞬时启动器页漏报）——")
@@ -3512,6 +4314,46 @@ enum SelfTest {
             ok = ok && pass
             print("  \(pass ? "✅" : "❌") 联动匹配「\(name)」 → \(got)")
         }
+        print("  —— 游戏绑定匹配（客户端改名 / 升级 / 移动位置仍对得上）——")
+        let bindCases: [(String?, String?, Bool)] = [
+            ("com.miHoYo.cloudgames.Nap", "/Applications/云·绝区零.app", true),          // 完全一致
+            ("com.miHoYo.cloudgames.Nap", "/Users/me/Applications/云·绝区零.app", true),  // 移动了位置（包名一致）
+            ("com.miHoYo.cloudgames.Nap.v2", "/Applications/云·绝区零.app", true),        // 客户端更新换了包名（路径一致）
+            ("com.google.Chrome", "/Applications/Google Chrome.app", false),              // 其他应用
+        ]
+        for c in bindCases {
+            let got = appMatchesBinding(name: "", bundleID: c.0, bundlePath: c.1, boundName: "云·绝区零",
+                                        boundBundleID: "com.miHoYo.cloudgames.Nap",
+                                        boundPath: "/Applications/云·绝区零.app")
+            let pass = got == c.2
+            ok = ok && pass
+            print("  \(pass ? "✅" : "❌") 绑定匹配·\(c.0 ?? "nil") @ \(c.1 ?? "nil") → \(got)")
+        }
+        print("  —— 看门狗跟随（游戏开→启动 / 游戏退→关闭；漏通知也能自愈）——")
+        let wdCases: [(Bool, Bool, Bool, WatchdogAction)] = [
+            (true, false, false, .launch),   // 游戏开、监控没开 → 拉起
+            (true, true, false, .none),      // 都在 → 不动
+            (true, true, true, .none),
+            (false, true, true, .quit),      // 游戏退、监控还在且跟随过 → 关闭
+            (false, true, false, .none),     // 用户手动打开、没跟随过 → 不能关
+            (false, false, true, .none),
+        ]
+        for c in wdCases {
+            let got = watchdogAction(gameRunning: c.0, monitorAlive: c.1, followed: c.2)
+            let pass = got == c.3
+            ok = ok && pass
+            print("  \(pass ? "✅" : "❌") 看门狗·游戏=\(c.0) 监控=\(c.1) 跟随=\(c.2) → \(got)")
+        }
+        let pidOut = parsePIDs("1234\n\n  5678 \nbad\n2\n")
+        let passPIDs = pidOut == [1234, 5678]
+        ok = ok && passPIDs
+        print("  \(passPIDs ? "✅" : "❌") pgrep 输出解析 → \(pidOut)")
+        let sb = Settings.shared
+        if sb.hasBinding {
+            print("  ✅ 游戏绑定：\(sb.boundGameName)（\(sb.boundGameBundleID)）@ \(sb.boundGamePath)")
+        } else {
+            print("  ➖ 游戏绑定：尚未绑定（首次打开应用会弹出「绑定游戏」引导）")
+        }
         print("  \(GameFollow.isInstalled ? "✅" : "➖") 看门狗 LaunchAgent: \(GameFollow.isInstalled ? "已安装" : "未安装（设置中可开启跟随游戏）")")
         print("  当前设置: 间隔 \(Settings.shared.intervalEffective) 秒 · 提醒方式 \(Settings.shared.notifyStyle.description) · 提示音 \(Settings.shared.soundOn ? "开" : "关")")
         print("  临近提醒: \(Settings.shared.nearAlertEnabled ? "开（少于 \(Settings.shared.nearAlertCount) 位时提醒）" : "关")")
@@ -3547,6 +4389,8 @@ struct Options {
     var uiTest = false
     var simulateCount: Int? = nil   // 仅调试：伪造排队人数，用于验证临近提醒/加速（仅 CLI 生效）
     var ocrDump: String? = nil      // 仅调试：对指定图片打印逐条 OCR + 解析结果（UI 改版排查）
+    var bindTest = false            // 仅调试：列出正在运行的应用并对云·绝区零跑一遍绑定检测
+    var bindSave = false            // 仅调试：配合 --bind-test，检测通过后写入绑定
 
     static func parse(_ args: [String]) -> Options {
         var o = Options()
@@ -3560,6 +4404,8 @@ struct Options {
             case "--ui-snapshot":    i += 1; if i < args.count { o.uiSnapshot = args[i] }
             case "--simulate-count": i += 1; if i < args.count, let v = Int(args[i]) { o.simulateCount = v }
             case "--ocr-dump":       i += 1; if i < args.count { o.ocrDump = args[i] }
+            case "--bind-test":      o.bindTest = true
+            case "--bind-save":      o.bindSave = true
             case "--diag-notify": o.diagNotify = true
             case "--ask":         o.askNotify = true
             case "--ui-test":     o.uiTest = true
@@ -3594,6 +4440,8 @@ func printHelp() {
           --test-notify          send a test alert with --self-test
           --diag-notify [--ask]  show notification authorization (--ask requests it)
           --ui-test              fire one real alert without touching the running instance
+          --bind-test [--bind-save]
+                                 debug: list running apps and run the Bind game check on ZZZ Cloud
           --simulate-count N     debug: fake the queue count (CLI + --once)
           --ui-snapshot <dir>    render the UI off-screen to PNG
           --watchdog             watchdog mode (internal)
@@ -3618,6 +4466,8 @@ func printHelp() {
       --test-notify          自检时发送一条测试提醒
       --diag-notify [--ask]  打印通知授权状态（--ask 会请求一次授权）
       --ui-test              独立弹一次真实提醒（不影响正在运行的监控）
+      --bind-test [--bind-save]
+                             仅调试：列出正在运行的应用，并对云·绝区零跑一遍绑定检测（加 --bind-save 写入绑定）
       --simulate-count N     仅调试：伪造排队人数（CLI + --once，用于验证临近提醒）
       --ui-snapshot <目录>   把设置/主界面/弹窗离屏渲染成 PNG（检查布局，不弹窗）
       --watchdog             看门狗模式（LaunchAgent 内部使用，勿手动运行）
@@ -3630,6 +4480,10 @@ struct App {
     static func main() async {
         let opts = Options.parse(CommandLine.arguments)
         if opts.intervalSet { Settings.shared.sessionInterval = Int(opts.interval) }
+        if opts.bindTest {
+            await runBindTest(save: opts.bindSave)
+            return
+        }
         if opts.diagNotify {
             runNotifyDiag(ask: opts.askNotify)
             return
