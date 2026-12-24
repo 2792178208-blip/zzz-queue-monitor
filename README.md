@@ -6,15 +6,15 @@
 
 **简体中文** · [English](README.en.md)
 
-一个 macOS 菜单栏小工具：后台盯着《云·绝区零》的排队窗口，**快到号时、进入游戏时、排队被系统打断时提醒你**，全程不把游戏窗口带到前台。
+一个 macOS 菜单栏 / Windows 托盘小工具：后台盯着《云·绝区零》的排队窗口，**快到号时、进入游戏时、排队被系统打断时提醒你**，全程不把游戏窗口带到前台。
 
 [![Release](https://img.shields.io/github/v/release/2792178208-blip/zzz-queue-monitor?label=release&color=2f7d57)](https://github.com/2792178208-blip/zzz-queue-monitor/releases)
 [![Downloads](https://img.shields.io/github/downloads/2792178208-blip/zzz-queue-monitor/total?color=4a9f76)](https://github.com/2792178208-blip/zzz-queue-monitor/releases)
-[![Platform](https://img.shields.io/badge/platform-macOS%2014%2B%20Universal-black)](https://www.apple.com/macos/)
-[![Language](https://img.shields.io/badge/language-Swift-orange)](https://swift.org/)
+[![Platform](https://img.shields.io/badge/platform-macOS%2014%2B%20%C2%B7%20Windows%2010%2F11-black)](https://github.com/2792178208-blip/zzz-queue-monitor/releases)
+[![Language](https://img.shields.io/badge/language-Swift%20%2F%20C%23-orange)](https://github.com/2792178208-blip/zzz-queue-monitor)
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-[下载最新版](https://github.com/2792178208-blip/zzz-queue-monitor/releases/latest) · [功能特性](#功能特性) · [安装](#安装) · [排队时窗口放哪](#排队时窗口放哪重要) · [兼容性](#兼容性与稳定性) · [常见问题](#常见问题)
+[下载最新版](https://github.com/2792178208-blip/zzz-queue-monitor/releases/latest) · [功能特性](#功能特性) · [安装](#安装) · [Windows 版](#windows-版) · [排队时窗口放哪](#排队时窗口放哪重要) · [兼容性](#兼容性与稳定性) · [常见问题](#常见问题)
 
 </div>
 
@@ -31,7 +31,7 @@
 
 ## 功能特性
 
-- 🖥️ **后台识别，零打扰**：ScreenCaptureKit 按窗口截图（窗口被其他窗口完全遮挡也能抓），全程不激活窗口。截图只在内存中交给系统 Vision OCR，**不落盘、不上传、无任何网络请求**。
+- 🖥️ **后台识别，零打扰**：ScreenCaptureKit 按窗口截图（窗口被其他窗口完全遮挡也能抓），全程不激活窗口。截图只在内存中交给系统 Vision OCR，**不落盘、不上传、无任何网络请求**（Windows 版用 `PrintWindow` 抓窗口，系统 OCR 优先、内置 Tesseract 兜底）。
 - 🔍 **排队人数识别（语义 + 几何双层，UI 改版不慌）**：
   1. 按语义正则读「前方排队人数 341 位」「前方 2025 人在排」「排队人数：N」等写法；
   2. 邦邦点 / 畅玩卡那几行也会写「0 人在排」，按「同一行的付费关键词」整体降权，不会把真人数读成 0；
@@ -41,13 +41,13 @@
 - **排到 / 进入游戏提醒**：排队弹窗消失（变成登录页、启动器、网络提示或加载画面都算）并复检确认后，**直接发「排队结束，正在进入游戏」提醒**。读到登录页特征（`点击进入游戏 / 切换账号 / 手机号注册 / 短信验证码` 等）时提示「已到登录界面」；排队结束后如果弹出「网络异常 / 网络不稳定 / 重新登录」之类提示，也会在提醒里点名，不会漏报或误判成还在排队（完全读不到文字时多等 4 秒确认，防 OCR 单帧瞬断）。
 - **临近提醒**：前方人数少于设定值（默认 5，可 1–99 调节、可关闭）时额外提醒一次，同一次排队只提醒一次；连续两次低值确认，防 OCR 误读。
 - ⚡ **自动加速**：人数少于设定值（默认 10）时自动把识别间隔压到设定值（默认 30 秒），阈值和间隔都可调，且绝不会比基础间隔更慢。
-- 🛡️ **后台守护（v1.2 起）**：云·绝区零是 iOS 应用，窗口离开当前桌面（最小化 / 别的桌面 / 别的应用原生全屏）约 1 分钟后会被 macOS 挂起、排队中止。排队期间窗口离开当前桌面满 20 秒先发一条**静音**预警；进程一被挂起**立刻按你的提醒方式响一次**——同一次事故只响这一次，被系统短暂唤醒又挂起也不重复；回到桌面恢复后弹窗自动收起；还能认出「游戏启动失败 / 排队已中止」弹窗（10 分钟内已为这次事故响过铃则只静音提醒）。只能预警，**阻止不了**系统挂起。
+- 🛡️ **后台守护（v1.2 起）**：云·绝区零是 iOS 应用，窗口离开当前桌面（最小化 / 别的桌面 / 别的应用原生全屏）约 1 分钟后会被 macOS 挂起、排队中止。排队期间窗口离开当前桌面满 20 秒先发一条**静音**预警；进程一被挂起**立刻按你的提醒方式响一次**——同一次事故只响这一次，被系统短暂唤醒又挂起也不重复；回到桌面恢复后弹窗自动收起；还能认出「游戏启动失败 / 排队已中止」弹窗（10 分钟内已为这次事故响过铃则只静音提醒）。只能预警，**阻止不了**系统挂起。Windows 版对应为：窗口最小化或被隐藏 20 秒静音提示，窗口无响应立即提醒。
 - 🧩 **首次使用绑定游戏**：第一次打开会弹出「绑定云·绝区零」向导——从**正在运行的应用**（不是进程列表）里选「云·绝区零」，点「检测并绑定」，用与后台监控相同的截图 + OCR 通路验证能否读到游戏画面。列表每 2 秒自动刷新，所以先装监控、后装/后开游戏也没关系，打开游戏后它会自动排到最上面。绑定后按 Bundle ID / 应用路径精准匹配（客户端改名、升级、移动位置仍能对上）。
-- **跟随云·绝区零**：LaunchAgent 看门狗，游戏打开 → 监控自动启动，游戏退出 → 监控同步关闭。关闭同时用 `NSRunningApplication.terminate()` 与 `pgrep` 拿到的真实 PID 兜底：2 秒未退出补 SIGTERM、4 秒补 SIGKILL；万一退出通知漏了，5 秒巡检也会补关。随登录自启，几乎零开销。
+- **跟随云·绝区零**：LaunchAgent 看门狗，游戏打开 → 监控自动启动，游戏退出 → 监控同步关闭。关闭同时用 `NSRunningApplication.terminate()` 与 `pgrep` 拿到的真实 PID 兜底：2 秒未退出补 SIGTERM、4 秒补 SIGKILL；万一退出通知漏了，5 秒巡检也会补关。随登录自启，几乎零开销。Windows 版由托盘进程自己巡检（游戏开着就启动识别、退出就停），随 Windows 登录自启（`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`）。
 - **省电与自动恢复**：排队成功进入游戏后**停止一切截图与 OCR**（零开销）；窗口不在当前桌面时暂停截图、不空耗电；单实例防重复启动；看门狗每 5 秒巡检（约每 15 秒重试拉起），监控意外退出会自动拉起；遇到 LaunchServices 幽灵记录会绕过它直接启动；升级后自动清理旧 Bundle ID 留下的看门狗。
 - 🧭 **主界面仪表盘**：大状态卡（状态 + 排队人数 + 最近检查时间）、绑定状态行、滚动实时日志，以及「立即检查 / 绑定游戏… / 测试提醒 / 设置… / 打开日志文件」快捷操作。
 - 🌏 **中英双语界面**：跟随系统语言，也可在设置里切换（English UI included）。
-- 🪶 **零第三方依赖**：只用系统框架（ScreenCaptureKit / Vision / AppKit / UserNotifications），单文件 Swift 源码。
+- 🪶 **零第三方依赖**：macOS 版只用系统框架（ScreenCaptureKit / Vision / AppKit / UserNotifications），单文件 Swift 源码；Windows 版为单文件 C#（WinForms），只内嵌一份 Tesseract 作为 OCR 兜底。
 
 ## 界面预览
 
@@ -69,11 +69,28 @@
 
 </details>
 
+<details>
+<summary>展开查看 Windows 版界面</summary>
+
+| 主界面（托盘 + 仪表盘） | 设置 | 首次绑定游戏 |
+|---|---|---|
+| ![Windows 主界面](docs/win-main.png) | ![Windows 设置](docs/win-settings.png) | ![Windows 绑定游戏](docs/win-binding.png) |
+
+![Windows 弹窗](docs/win-alert.png)
+
+</details>
+
 ## 系统要求
+
+**macOS 版**
 
 - **macOS 14 Sonoma 或更高**（使用 `SCScreenshotManager`）
 - **Universal 二进制**：发布包同时包含 Apple Silicon（arm64）与 Intel（x86_64）两个切片；也可按下方步骤从源码构建
 - 首次运行需授予**屏幕录制**权限；想用系统横幅还需允许**通知**
+
+**Windows 版**
+
+- **Windows 10 / 11 x64**，下载单文件 exe 双击运行，详见 [Windows 版](#windows-版)
 
 ## 安装
 
@@ -99,7 +116,23 @@ open "dist/云绝区零排队监控.app"
 >
 > **关于 Bundle ID**：优先取 `BUNDLE_ID` 环境变量，其次读项目根目录的 `.bundleid` 文件，最后回退到 `io.github.zzzqueue.monitor`。换 Bundle ID 等于换应用身份，屏幕录制 / 通知需要重新授权。
 
+## Windows 版
+
+到 [Releases](https://github.com/2792178208-blip/zzz-queue-monitor/releases/latest) 下载 `ZZZQueueMonitor-v1.2.5-win-x64.exe`，双击运行即可，无需安装。
+
+- **系统要求**：Windows 10 / 11 x64。单文件 exe，自带 .NET 8 运行时，不用另装。
+- **首次运行**：弹出「绑定云·绝区零」向导——从「正在运行的应用」里选云·绝区零 → 点「检测并绑定」。列表每 2 秒刷新，先开了监控再开游戏也会自动把游戏排到最前。之后缩到托盘常驻，主界面是仪表盘（状态卡、绑定行、实时日志）加「立即检查 / 绑定游戏… / 设置… / 测试提醒 / 打开日志」。
+- **功能对应**：排队人数与预计等待识别（同一套语义 + 几何双层逻辑）、临近提醒、自动加速、进入游戏 / 登录界面 / 网络提示 / 排队中止提醒、横幅（托盘气泡）/ 置顶弹窗 / 两者 + 提示音、后台守护（窗口最小化或被隐藏 20 秒静音提示，窗口无响应立即提醒）、跟随游戏（游戏启动自动监控、退出自动停止，随 Windows 登录自启）、防休眠、中英双语。
+- **SmartScreen**：exe 未签名，首次运行可能被 SmartScreen 拦截，点「更多信息 → 仍要运行」即可。
+- **与 macOS 版不同的实现**：OCR 优先用系统 OCR（`Windows.Media.Ocr`），缺中文语言包或不可用时自动改用内置的 Tesseract 模型（首次用到时解压到 `%LOCALAPPDATA%\ZZZQueueMonitor\runtime`，约 9 MB）；抓图用 `PrintWindow`，被遮挡也能抓，失败时退回屏幕抓取。配置在 `%APPDATA%\ZZZQueueMonitor\config.json`，日志在 `%LOCALAPPDATA%\ZZZQueueMonitor\monitor.log`。
+- **命令行**：`--self-test`、`--once`、`--ocr-test <图片>`、`--bind-test`、`--window <关键字>`、`--ocr auto|winrt|tesseract`、`--ui-snapshot <目录>`、`--mock-game <图片>` 等，`--help` 查看全部。
+- **客户端适配**：按 Windows 版《云·绝区零》（`Zenless Zone Zero Cloud.exe`，窗口标题「云·绝区零」）的登录页（进入游戏 / 账号密码 / 输入手机号 / 验证码）与启动器画面核对并适配过；登录页不会被误判成「已在游戏中」而休眠。
+
+> Windows 版由 macOS 版移植而来，核心识别逻辑一致；目前只做了基础验证，欢迎试用并把问题反馈到 Issues。
+
 ## 首次运行
+
+> 本节为 macOS 版流程；Windows 版见 [Windows 版](#windows-版)。
 
 1. 启动后弹出主界面；**首次使用会打开「绑定云·绝区零」向导**：从正在运行的应用里选「云·绝区零」→ 点「检测并绑定」。先装监控、后装/后开游戏也没问题——列表每 2 秒自动刷新，游戏打开后会自动排到最上面；也可以点「稍后再说」，之后在主界面、菜单栏或设置里点「绑定游戏…」重来。
 2. 同时会请求**通知**权限（可拒绝，之后可在设置里再开）。
@@ -110,7 +143,7 @@ open "dist/云绝区零排队监控.app"
 
 ## 设置详解
 
-菜单栏图标 →「设置…」：
+菜单栏图标 →「设置…」（Windows 版：托盘图标 →「设置…」，设置项基本对应，存储路径与差异见 [Windows 版](#windows-版)）：
 
 | 设置项 | 说明 |
 |---|---|
@@ -141,6 +174,8 @@ open "dist/云绝区零排队监控.app"
 > 这其实是本工具最值得先读的一段：**监控只能帮你「知情 + 及时补救」，不能帮你保活。**
 
 ## 工作原理
+
+以下为 macOS 版；Windows 版状态机相同，抓图换成 `PrintWindow`（失败退回屏幕抓取），OCR 为系统 OCR 优先、Tesseract 兜底，守护对象改为窗口可见性与进程响应。
 
 ```
 找窗口（标题 / 进程名含「绝区零」，或进程属于云游戏客户端，或用户绑定的应用 Bundle ID / 路径）
@@ -188,6 +223,7 @@ open "dist/云绝区零排队监控.app"
 - **云·绝区零改版或改名**：窗口与进程按「用户绑定的应用（Bundle ID / 路径优先）+ 中文云名 / 云游戏包名（`com.miHoYo.cloudgames.*`）/ `CloudGame` 可执行文件 / 英文名」多重匹配；登录页锚点补充了「手机号注册 / 短信验证码 / 登出账号 / 选择服务器 / 欢迎回来」等米游社登录界面文字；人数识别是语义 + 几何双层，多数改版不用改代码。彻底改版时可跑 `--ocr-dump` 看原始识别结果，再调整 `zzz_monitor.swift` 顶部的关键词表。
 - **系统接口失效的兜底**：挂起检测依赖系统提供的进程挂起计数。即使未来系统限制读取，仍保留「离开桌面 20 秒静音预警」和「排队已中止弹窗提醒」，只是无法在挂起当秒报警；看门狗安装失败会写入日志；提醒音在系统音效缺失时退回系统蜂鸣。
 - **看门狗与自愈**：游戏打开 / 退出联动；每 5 秒巡检——游戏在跑但监控缺席会补拉起，游戏已退但监控还在会补关闭；关闭走「NSRunningApplication.terminate() + pgrep 真实 PID」双通道，2 秒未退补 SIGTERM、4 秒补 SIGKILL；升级后自动清理旧 Bundle ID 留下的看门狗；单实例锁由内核在进程退出时自动释放，不会残留死锁。
+- **Windows 版**：OCR 优先用系统 `Windows.Media.Ocr`（需有中文 OCR 语言包），缺失或不可用时自动改用内置 Tesseract 5 + `chi_sim` 模型；抓图用 `PrintWindow`（被遮挡也能抓，失败退回屏幕抓取）。识别与守护逻辑沿用 macOS 版；目前只做了基础验证，遇到问题欢迎带 `--ocr-test` 输出或日志反馈。
 
 ## 常见问题
 
@@ -236,9 +272,9 @@ v1.2.4 已修：以前关闭只调 `NSRunningApplication.terminate()`，而看�
 
 ## 已知限制
 
-- 仅支持 macOS 14+，不打算移植到 Windows / Linux。
+- macOS 版仅支持 macOS 14+；Windows 版支持 Windows 10 / 11 x64（见 [Windows 版](#windows-版)），暂无 Linux 版。
 - 依赖界面文案（已做语义 + 几何容错，彻底改版仍可能需更新 `queueCountPatterns`）。
-- 排队时游戏窗口必须留在当前桌面上（可以被遮挡）。最小化、放到别的桌面、原生全屏应用都会让 macOS 挂起游戏、排队中止，监控只能预警、无法阻止；显示器休眠或锁屏时也可能拿不到实时画面。
+- 排队时游戏窗口必须留在当前桌面上（可以被遮挡），这是 macOS 版云游戏被系统挂起导致的。最小化、放到别的桌面、原生全屏应用都会让 macOS 挂起游戏、排队中止，监控只能预警、无法阻止；显示器休眠或锁屏时也可能拿不到实时画面。
 - 非官方工具，不保证与未来版本兼容。
 
 ## 开发与贡献
@@ -250,7 +286,7 @@ swiftc -O -swift-version 5 -parse-as-library -target arm64-apple-macos14.0 zzz_m
 ./zzz-monitor --self-test
 ```
 
-打包发布用 `./make_app.sh`（固定 macOS 14 部署目标并合成 Universal 二进制）。欢迎 Issue / PR；提交前请先跑一遍 `--self-test`，反馈识别问题时附上 `--ocr-dump` 输出（注意先脱敏）最有效。
+打包发布用 `./make_app.sh`（固定 macOS 14 部署目标并合成 Universal 二进制）。Windows 版在 `windows/`（C# / .NET 8 WinForms），用 `windows/build_win.sh` 或 `dotnet publish` 出单文件 exe，构建、测试与已知限制见 [windows/README.md](windows/README.md)。欢迎 Issue / PR；提交前请先跑一遍 `--self-test`，反馈识别问题时附上 `--ocr-dump`（Windows 版为 `--ocr-test`）输出（注意先脱敏）最有效。
 
 ## 参考与致谢
 
@@ -260,6 +296,7 @@ swiftc -O -swift-version 5 -parse-as-library -target arm64-apple-macos14.0 zzz_m
 - [macOCR](https://github.com/schappim/macOCR)：Vision `VNRecognizeTextRequest` 全离线 OCR 的参考；
 - [Genshin-Cloud-Auto](https://github.com/nanosan0/Genshin-Cloud-Auto)：Windows 端「截屏检测排队画面 → 清队后推送」的思路参考；
 - 系统框架：ScreenCaptureKit、Vision、AppKit、UserNotifications。
+- Windows 版：[Tesseract OCR](https://github.com/tesseract-ocr/tesseract) 5.2.0（win-x64 原生库）与 [tessdata_fast](https://github.com/tesseract-ocr/tessdata_fast) 的 `chi_sim` 模型，作为 OCR 兜底内嵌在 exe 中（Apache-2.0）；其余为 .NET 8 与 WinForms / Win32。
 
 README 的版式与写作风格参考了米哈游生态里的开源项目 [MaaPetit](https://github.com/architect9331/MaaPetit)、[ZenlessZoneZero-OneDragon](https://github.com/OneDragon-Anything/ZenlessZoneZero-OneDragon) 与 [March7thAssistant](https://github.com/moesnow/March7thAssistant)，特此致谢。
 

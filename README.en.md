@@ -6,15 +6,15 @@
 
 [简体中文](README.md) · **English**
 
-A tiny macOS menu-bar app that watches the *Zenless Zone Zero* cloud queue in the background and pings you **when your turn is near, when the game actually starts, and when macOS interrupts the queue** — without ever bringing the game window to the foreground.
+A tiny macOS menu-bar / Windows tray utility that watches the *Zenless Zone Zero* cloud queue in the background and pings you **when your turn is near, when the game actually starts, and when the OS interrupts the queue** — without ever bringing the game window to the foreground.
 
 [![Release](https://img.shields.io/github/v/release/2792178208-blip/zzz-queue-monitor?label=release&color=2f7d57)](https://github.com/2792178208-blip/zzz-queue-monitor/releases)
 [![Downloads](https://img.shields.io/github/downloads/2792178208-blip/zzz-queue-monitor/total?color=4a9f76)](https://github.com/2792178208-blip/zzz-queue-monitor/releases)
-[![Platform](https://img.shields.io/badge/platform-macOS%2014%2B%20Universal-black)](https://www.apple.com/macos/)
-[![Language](https://img.shields.io/badge/language-Swift-orange)](https://swift.org/)
+[![Platform](https://img.shields.io/badge/platform-macOS%2014%2B%20%C2%B7%20Windows%2010%2F11-black)](https://github.com/2792178208-blip/zzz-queue-monitor/releases)
+[![Language](https://img.shields.io/badge/language-Swift%20%2F%20C%23-orange)](https://github.com/2792178208-blip/zzz-queue-monitor)
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-[Download latest](https://github.com/2792178208-blip/zzz-queue-monitor/releases/latest) · [Features](#features) · [Install](#installation) · [Where to keep the window](#where-to-keep-the-window-while-queueing) · [Compatibility](#compatibility--stability) · [FAQ](#faq)
+[Download latest](https://github.com/2792178208-blip/zzz-queue-monitor/releases/latest) · [Features](#features) · [Install](#installation) · [Windows version](#windows-version) · [Where to keep the window](#where-to-keep-the-window-while-queueing) · [Compatibility](#compatibility--stability) · [FAQ](#faq)
 
 </div>
 
@@ -31,7 +31,7 @@ This tool stays deliberately modest: **it captures the game window in the backgr
 
 ## Features
 
-- 🖥️ **Background recognition, zero interruption**: window-level capture through ScreenCaptureKit (works even when the window is fully covered by other windows), never activating the window. Frames go straight to the system Vision OCR in memory — **nothing hits the disk, nothing is uploaded, no network requests at all**.
+- 🖥️ **Background recognition, zero interruption**: window-level capture through ScreenCaptureKit (works even when the window is fully covered by other windows), never activating the window. Frames go straight to the system Vision OCR in memory — **nothing hits the disk, nothing is uploaded, no network requests at all** (the Windows build captures the window with `PrintWindow` and prefers the system OCR, with Tesseract as fallback).
 - 🔍 **Queue-position parsing (semantic + geometric, survives UI redesigns)**:
   1. Semantic regexes read `前方排队人数 341 位`, `前方 2025 人在排`, `排队人数: N` and similar wordings;
   2. The booster / pass rows also print `0 人在排`, so candidates sitting on a paid row (邦邦点 / 畅玩卡) are down-weighted as a whole and never beat the real count;
@@ -41,13 +41,13 @@ This tool stays deliberately modest: **it captures the game window in the backgr
 - **Queue-success / entering-game alert**: as soon as the queue popup disappears (login screen, launcher, network notice or loading frame) and a recheck confirms it, the app **fires the "queue finished — entering the game" alert**. Login-screen anchors (`点击进入游戏 / 切换账号 / 手机号注册 / 短信验证码`, …) produce "at the login screen"; if a network notice appears after the queue (网络异常 / 网络不稳定 / 重新登录, …) the alert names that phrase, so it is neither missed nor mistaken for still queueing. When no text is readable at all, it waits 4 s before confirming to avoid single-frame OCR glitches.
 - **Near-turn alert**: one extra alert when players ahead drops below a threshold (default 5, adjustable 1–99, can be disabled) — once per queue, confirmed by two consecutive low readings to avoid OCR misreads.
 - ⚡ **Auto speed-up**: when players ahead is below a threshold (default 10), polling switches to a faster interval (default 30 s). Both values adjustable; never slower than your base interval.
-- 🛡️ **Background guard (since v1.2)**: *ZZZ Cloud* is an iOS app. When its window leaves the current desktop (minimized / another desktop / behind a native full-screen app), macOS suspends it after about a minute and the queue aborts. While queueing, the guard sends one **silent** heads-up after the window has been away for 20 s, and alerts **the instant the process is suspended — in your chosen delivery style**. Exactly one audible alert per incident, even if macOS briefly wakes and re-suspends the game; the panel dismisses itself once the game is back; the "Launch failed / queue aborted" dialog is recognised as well (a silent heads-up only if that incident already rang the suspension alarm within 10 minutes). It can only warn — it **cannot stop** the suspension.
+- 🛡️ **Background guard (since v1.2)**: *ZZZ Cloud* is an iOS app. When its window leaves the current desktop (minimized / another desktop / behind a native full-screen app), macOS suspends it after about a minute and the queue aborts. While queueing, the guard sends one **silent** heads-up after the window has been away for 20 s, and alerts **the instant the process is suspended — in your chosen delivery style**. Exactly one audible alert per incident, even if macOS briefly wakes and re-suspends the game; the panel dismisses itself once the game is back; the "Launch failed / queue aborted" dialog is recognised as well (a silent heads-up only if that incident already rang the suspension alarm within 10 minutes). It can only warn — it **cannot stop** the suspension. On Windows the guard is the counterpart: a silent heads-up once the window has been minimised or hidden for 20 s, and an instant alert when the window stops responding.
 - 🧩 **First-run game binding**: the first launch opens a "Bind 云·绝区零" guide — pick **云·绝区零 from the running apps** (not a process list), click "Detect & Bind", and the same capture + OCR path as monitoring verifies the game screen is readable. The list refreshes every 2 s, so installing the monitor before the game works too: launch the game and it pops to the top automatically. Binding matches by bundle ID / app path, so a renamed, updated or moved client still matches.
-- **Follow the game**: a LaunchAgent watchdog starts monitoring when the game launches and stops it when the game quits. Stopping uses both `NSRunningApplication.terminate()` and the real PIDs from `pgrep`: SIGTERM after 2 s if it hasn't quit, SIGKILL after 4 s; if the quit notification is ever missed, the 5-second sweep still stops it. Starts at login, virtually zero overhead.
+- **Follow the game**: a LaunchAgent watchdog starts monitoring when the game launches and stops it when the game quits. Stopping uses both `NSRunningApplication.terminate()` and the real PIDs from `pgrep`: SIGTERM after 2 s if it hasn't quit, SIGKILL after 4 s; if the quit notification is ever missed, the 5-second sweep still stops it. Starts at login, virtually zero overhead. On Windows the tray process runs this check itself (monitoring starts while the game is running and stops when it quits) and launches at Windows sign-in via `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
 - **Low power, self-healing**: after a successful entry, all capture and OCR stop (zero overhead); capture pauses while the window is off the current desktop so nothing is wasted; single-instance guard; the watchdog sweeps every 5 s (relaunching about every 15 s if needed) and relaunches monitoring if it dies, falling back to a direct launch if a stale LaunchServices record gets in the way; stale watchdogs left by an older bundle ID are cleaned up automatically.
 - 🧭 **Dashboard**: large status card (state + queue position + last check), a binding status line, scrolling live log, and quick actions — Check now / Bind game… / Test alert / Settings… / Open log file.
 - 🌏 **Bilingual UI**: follows the system language (Chinese/English) and can be switched in Settings.
-- 🪶 **No third-party dependencies**: only system frameworks (ScreenCaptureKit / Vision / AppKit / UserNotifications), in a single Swift source file.
+- 🪶 **No third-party dependencies**: the macOS build uses only system frameworks (ScreenCaptureKit / Vision / AppKit / UserNotifications) in a single Swift source file; the Windows build is a single C# file (WinForms) with one embedded Tesseract model as the OCR fallback.
 
 ## Screenshots
 
@@ -69,11 +69,28 @@ This tool stays deliberately modest: **it captures the game window in the backgr
 
 </details>
 
+<details>
+<summary>Windows version screenshots</summary>
+
+| Dashboard (tray + status) | Settings | First-run binding |
+|---|---|---|
+| ![Windows dashboard](docs/win-main.png) | ![Windows settings](docs/win-settings.png) | ![Windows binding](docs/win-binding.png) |
+
+![Windows panel](docs/win-alert.png)
+
+</details>
+
 ## Requirements
+
+**macOS**
 
 - **macOS 14 Sonoma or later** (uses `SCScreenshotManager`)
 - **Universal binary**: the release bundles both Apple Silicon (arm64) and Intel (x86_64) slices; you can also build from source below
 - **Screen Recording** permission on first run; **Notifications** permission if you want system banners
+
+**Windows**
+
+- **Windows 10 / 11 x64**: download the single-file exe and run it — see [Windows version](#windows-version)
 
 ## Installation
 
@@ -99,7 +116,23 @@ open "dist/云绝区零排队监控.app"
 >
 > **About the Bundle ID**: it comes from the `BUNDLE_ID` env var, then a local `.bundleid` file, then falls back to `io.github.zzzqueue.monitor`. Changing it changes the app's identity — Screen Recording / Notifications must be granted again.
 
+## Windows version
+
+Download `ZZZQueueMonitor-v1.2.5-win-x64.exe` from [Releases](https://github.com/2792178208-blip/zzz-queue-monitor/releases/latest) and double-click it — no installation needed.
+
+- **Requirements**: Windows 10 / 11 x64. One exe with the .NET 8 runtime bundled; nothing else to install.
+- **First run**: the "Bind 云·绝区零" guide opens — pick 云·绝区零 under running apps, then click "Detect & Bind". The list refreshes every 2 s, so starting the monitor before the game is fine: the game still moves to the top. After that it lives in the tray; the dashboard is a status card, binding line and live log, plus Check now / Bind game… / Settings… / Test alert / Open log.
+- **Feature parity**: players-ahead and estimated-wait parsing (the same semantic + geometric two-layer logic), near-turn alert, auto speed-up, entering-game / login screen / network notice / queue-aborted alerts, banner (tray balloon) / topmost panel / both + sound, background guard (silent heads-up after the window has been minimised or hidden for 20 s; instant alert when the window stops responding), follow the game (monitoring starts with the game and stops when it quits; launches at Windows sign-in), keep-awake, Chinese/English UI.
+- **SmartScreen**: the exe is unsigned, so SmartScreen may block the first launch — click "More info → Run anyway".
+- **Differences from the macOS build**: OCR prefers the system engine (`Windows.Media.Ocr`) and falls back to the bundled Tesseract model when the Chinese OCR language pack is missing or unavailable (extracted on first use to `%LOCALAPPDATA%\ZZZQueueMonitor\runtime`, ~9 MB). Window capture uses `PrintWindow` — it works when the window is covered, falling back to screen capture. Settings live in `%APPDATA%\ZZZQueueMonitor\config.json`; the log is `%LOCALAPPDATA%\ZZZQueueMonitor\monitor.log`.
+- **Command line**: `--self-test`, `--once`, `--ocr-test <image>`, `--bind-test`, `--window <keyword>`, `--ocr auto|winrt|tesseract`, `--ui-snapshot <dir>`, `--mock-game <image>` and more — run `--help` for the full list.
+- **Client notes**: matched against the Windows Cloud ZZZ client (`Zenless Zone Zero Cloud.exe`, window title「云·绝区零」): its login page（进入游戏 / 账号密码 / 输入手机号 / 验证码) and launcher screen are recognised, and the login page no longer puts the monitor to sleep as “already in game”.
+
+> The Windows build is a port of the macOS one with the same core recognition logic; it has had only basic validation so far. Try it out, and report anything you run into via Issues.
+
 ## First run
+
+> This section covers the macOS build; for Windows see [Windows version](#windows-version).
 
 1. The dashboard opens; on first use the **"Bind 云·绝区零" guide** appears — pick 云·绝区零 from running apps, then click "Detect & Bind". Installing the monitor before the game is fine: the list refreshes every 2 s and the game pops to the top once launched. You can also click "Later" and reopen it from "Bind game…" on the dashboard, menu bar or Settings.
 2. The app asks for **Notifications** permission (optional; you can enable it later in Settings).
@@ -110,7 +143,7 @@ The menu-bar icon reflects the state: ⏳ queueing / 🎮 in game / ❓ window n
 
 ## Settings
 
-Menu-bar icon → Settings…:
+Menu-bar icon → Settings… (Windows: tray icon → Settings… — the options largely match; for storage paths and differences see [Windows version](#windows-version)):
 
 | Setting | Description |
 |---|---|
@@ -141,6 +174,8 @@ Settings live in `~/Library/Preferences/com.sunwenzhe.zzzqueue.plist` (follows t
 > This is the most important section to read first: **the monitor can only inform you in time — it cannot keep the game alive.**
 
 ## How it works
+
+The following describes the macOS build. Windows uses the same state machine; capture switches to `PrintWindow` (falling back to screen capture), OCR prefers the system engine with Tesseract as fallback, and the guard watches window visibility and process responsiveness instead.
 
 ```
 find window (title / process name contains "绝区零", or process belongs to the cloud game client, or the app bound by the user — bundle ID / path)
@@ -188,6 +223,7 @@ find window (title / process name contains "绝区零", or process belongs to th
 - **Game redesigns or renames**: window and process matching covers the bound app first (bundle ID / path), then the Chinese cloud name, the cloud bundle ID (`com.miHoYo.cloudgames.*`), the `CloudGame` executable and the English name. Login anchors now include miHoYo-account screen text (`手机号注册 / 短信验证码 / 登出账号 / 选择服务器 / 欢迎回来`, …). Count parsing is two-layered (semantic regexes + geometry), so most redesigns need no code change. For a complete overhaul, run `--ocr-dump` to see raw OCR and adjust the keyword tables at the top of `zzz_monitor.swift`.
 - **Fallbacks when system interfaces change**: suspension detection reads the system's process suspend count. Even if a future OS restricts that, the 20-second off-desktop heads-up and the "queue aborted" dialog alert keep working — only the instant suspension alarm would be lost. Watchdog install failures are logged; if the system Glass sound is unavailable, alerts fall back to the system beep.
 - **Watchdog & self-healing**: starts/stops with the game; a 5-second sweep relaunches a missing monitor while the game runs and stops a leftover monitor after the game quits; stopping uses both `NSRunningApplication.terminate()` and real PIDs from `pgrep` (SIGTERM after 2 s, SIGKILL after 4 s); stale watchdogs from an older bundle ID are cleaned up; the single-instance lock is released by the kernel on exit, so it cannot deadlock.
+- **Windows build**: OCR prefers the system `Windows.Media.Ocr` engine (which needs a Chinese OCR language pack) and falls back to the bundled Tesseract 5 + `chi_sim` model when it is missing or unavailable; capture uses `PrintWindow` (works when covered, falling back to screen capture). Recognition and guard logic follow the macOS build. It has had only basic validation so far and has not yet been run for long on real Windows — if you hit something, please share `--ocr-test` output or the log.
 
 ## FAQ
 
@@ -236,9 +272,9 @@ Intentional (sleep would interrupt recognition). Turn off "Prevent idle sleep" i
 
 ## Limitations
 
-- macOS 14+ only; no plans for Windows / Linux ports.
+- The macOS build supports macOS 14+ only; the Windows build supports Windows 10 / 11 x64 (see [Windows version](#windows-version)). No Linux build is planned.
 - Recognition depends on UI text (semantic + geometric fallbacks cover most redesigns; a complete overhaul may still require updating `queueCountPatterns`).
-- While queueing the game window must stay on the current desktop (it may be covered). Minimising it, moving it to another desktop or leaving it behind a native full-screen app makes macOS suspend the game and abort the queue; the monitor can only warn, not prevent. A sleeping display or a locked screen may also prevent real-time capture.
+- On macOS the game window must stay on the current desktop while queueing (it may be covered), because macOS suspends cloud games that leave it. Minimising it, moving it to another desktop or leaving it behind a native full-screen app makes macOS suspend the game and abort the queue; the monitor can only warn, not prevent. A sleeping display or a locked screen may also prevent real-time capture.
 - Unofficial tool; no guarantee of compatibility with future versions.
 
 ## Development & contributing
@@ -250,7 +286,7 @@ swiftc -O -swift-version 5 -parse-as-library -target arm64-apple-macos14.0 zzz_m
 ./zzz-monitor --self-test
 ```
 
-Use `./make_app.sh` for release builds (fixed macOS 14 deployment target, Universal binary). Issues and PRs are welcome. Please run `--self-test` before submitting; when reporting recognition problems, attach the `--ocr-dump` output (redacted) — that helps most.
+Use `./make_app.sh` for release builds (fixed macOS 14 deployment target, Universal binary). The Windows build lives in `windows/` (C# / .NET 8 WinForms); `windows/build_win.sh` or `dotnet publish` produces the single-file exe — see [windows/README.md](windows/README.md) for build steps, tests and known limitations. Issues and PRs are welcome. Please run `--self-test` before submitting; when reporting recognition problems, attach the `--ocr-dump` output (`--ocr-test` on Windows, redacted) — that helps most.
 
 ## References & thanks
 
@@ -260,6 +296,7 @@ There is no existing macOS cloud-gaming queue monitor to borrow from; the approa
 - [macOCR](https://github.com/schappim/macOCR): reference for fully offline OCR with Vision `VNRecognizeTextRequest`;
 - [Genshin-Cloud-Auto](https://github.com/nanosan0/Genshin-Cloud-Auto): reference for the Windows-side idea of "detect the queue screen → push a notification once cleared";
 - System frameworks: ScreenCaptureKit, Vision, AppKit, UserNotifications.
+- Windows build: [Tesseract OCR](https://github.com/tesseract-ocr/tesseract) 5.2.0 (win-x64 native libraries) and the `chi_sim` model from [tessdata_fast](https://github.com/tesseract-ocr/tessdata_fast), embedded in the exe as the OCR fallback (Apache-2.0); everything else is .NET 8 with WinForms / Win32.
 
 The README layout and writing style are inspired by open-source projects in the miHoYo ecosystem — [MaaPetit](https://github.com/architect9331/MaaPetit), [ZenlessZoneZero-OneDragon](https://github.com/OneDragon-Anything/ZenlessZoneZero-OneDragon) and [March7thAssistant](https://github.com/moesnow/March7thAssistant). Many thanks.
 

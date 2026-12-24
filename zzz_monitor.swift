@@ -60,7 +60,7 @@ let appBundleID: String = Bundle.main.bundleIdentifier ?? "io.github.zzzqueue.mo
 /// 排队弹窗**强特征**：出现即基本可判定（旧版「排队中…/前方排队人数/退出排队」
 /// 与新版「排队中⋯/免费时长队列/前方 2025 人在排」都在覆盖范围内）
 let queueKeywords = ["排队中", "排队人数", "退出排队", "取消排队", "正在排队",
-                     "排队等待", "排队队列", "等候中", "前方排队"]
+                     "排队等待", "排队队列", "等候中", "前方排队", "队列准备中"]
 /// 排队弹窗**弱特征**：单独出现不足以判定（启动器/活动页也可能写「排队」「队列」），
 /// 必须再配合「人数/分钟/预计/等待/时长」这类上下文词。UI 改文案时按语义兜底。
 let queueWeakKeywords = ["排队", "队列", "等候", "前方"]
@@ -72,6 +72,8 @@ let queueCountPatterns: [(pattern: String, score: Int)] = [
     (#"前方\s*排队人数[^\d\n]{0,4}(\d{1,7})"#, 100),          // 旧版：前方排队人数 341 位
     (#"前方\s*(\d{1,7})\s*(?:人|位|名)?\s*(?:在排|排队|等待|等候)"#, 96),  // 新版：前方2025人在排
     (#"排队人数[^\d\n]{0,4}(\d{1,7})"#, 92),                     // 泛指：排队人数：341
+    (#"正排在\s*第?\s*(\d{1,7})"#, 94),                         // 目前正排在第12名, 共有30名玩家正在排队。
+    (#"已排到\s*(\d{1,7})\s*位"#, 90),                          // 这条队列已排到 5 位
     (#"前方\s*(\d{1,7})\s*(?:人|位|名)"#, 88),                   // 前方 341 位
     (#"(?:排队|队列)[^\d\n]{0,3}(\d{1,7})\s*(?:人|位|名)"#, 70),  // 队列 341 人
     (#"(\d{1,7})\s*(?:人|位|名)\s*(?:在排|排队|等待|等候)"#, 60),  // 341 人在排（弱）
@@ -118,9 +120,11 @@ func queueSignal(in text: String) -> Bool {
 /// 登录后/登录页的真实文字锚点；只放只有登录界面才会出现的短语，避免把启动器主页误判成游戏
 /// （「进入游戏」单独出现不算——排队弹窗自己的说明就写「进入游戏后将使用免费时长」）。
 let gameStrongKeywords = ["点击进入游戏", "点击进入", "点击登录", "切换账号", "健康游戏忠告",
-                          "米哈游通行证", "扫码登录", "点击屏幕",
+                          "米哈游通行证", "扫码登录", "点击屏幕", "点击任意处", "立即登录", "退出登录",
                           "手机号注册", "短信验证码", "登出账号", "选择服务器", "选择账号",
-                          "欢迎回来", "验证码登录"]
+                          "欢迎回来", "验证码登录",
+                          // Windows 版客户端（云·绝区零 PC，Qt 登录页）的真实锚点：输入手机号 / 账号密码 / 保留登录记录
+                          "输入手机号", "账号密码", "保留登录记录"]
 /// 启动器主页特征（排队弹窗背后的页面）
 let launcherKeywords = ["开始游戏", "畅玩卡", "典藏计划", "邦邦点", "免费时长", "全端支持", "充值", "立即开通"]
 /// 较弱的游戏画面特征（放在启动器之后判断，避免启动器底部的适龄提示误判）
@@ -130,7 +134,10 @@ let networkKeywords = ["网络异常", "网络连接失败", "网络连接超时
                        "连接失败", "连接已断开", "连接超时", "重新连接",
                        "登录超时", "排队失败", "排队已失效", "请检查网络", "无法连接",
                        "网络不佳", "网络较差", "网络连接中断", "连接中断", "与服务器断开",
-                       "重新登录", "掉线", "网络不可用", "网络请求失败", "服务器繁忙"]
+                       "重新登录", "掉线", "网络不可用", "网络请求失败", "服务器繁忙",
+                       "网络不给力", "网络差", "网络中断", "网络波动", "链接中断", "服务器连接中断",
+                       "服务器出现异常", "服务异常", "登录失效", "登录已失效", "当前网络异常",
+                       "当前网络状态不佳", "网络环境较差"]
 
 /// 命中网络提示时返回命中的短语（纯函数，可单测）
 func networkPrompt(in text: String) -> String? {
@@ -141,15 +148,45 @@ func networkPrompt(in text: String) -> String? {
 /// 根因：云·绝区零是 iOS 应用，在 Mac 上窗口不在当前桌面（其他桌面 / 别的应用全屏 / 最小化）
 /// 约 35~40 秒后会被 RunningBoard 挂起，心跳中断 → 服务器判排队中止 → 回到前台时弹这个框。
 /// 弹窗叠在启动器主页上，主页的「不限时长 / 免费时长」会被弱特征误判成「排队中」，所以必须先判它。
-let queueAbortKeywords = ["排队已中止", "排队中止", "排队已终止", "队列已中止"]
+let queueAbortKeywords = ["排队已中止", "排队中止", "排队已终止", "队列已中止",
+                          "排队人数爆满", "快速队列排队人数已满", "当前队列异常", "队列异常",
+                          "账号已在其他设备开始排队", "已退出排队", "当前队列排队等待时间过长",
+                          "云游戏排队异常"]
 
 /// 命中「排队已中止」弹窗（纯函数，可单测）
 func queueAbortSignal(in text: String) -> Bool {
     if queueAbortKeywords.contains(where: text.contains) { return true }
     // OCR 抖动兜底：弹窗标题 + 说明句里的稳定片段（任一组合）
     if text.contains("游戏启动失败"),
-       text.contains("后台排队") || text.contains("设备息屏") { return true }
+       text.contains("后台排队") || text.contains("设备息屏") || text.contains("请重新开启游戏") { return true }
     return text.contains("后台排队") && text.contains("网络断开")
+}
+
+/// 排队中止的具体原因（决定提醒标题与文案；来自云·绝区零 3.4 客户端文案）。
+enum QueueAbortReason: String, Equatable {
+    case aborted      // 游戏启动失败 / 排队已中止
+    case userExit     // 已退出排队
+    case otherDevice  // 账号已在其他设备开始排队
+    case full         // 排队人数已满 / 等待时间过长
+}
+
+func queueAbortReason(of text: String) -> QueueAbortReason {
+    if text.contains("已退出排队") { return .userExit }
+    if text.contains("其他设备") { return .otherDevice }
+    if text.contains("爆满") || text.contains("人数已满") || text.contains("等待时间过长") { return .full }
+    return .aborted
+}
+
+/// 是否处于「登录 / 进入游戏」页面（纯函数，可单测）。
+/// 云·绝区零 Windows 版客户端打开后先显示米哈游登录页（输入手机号 / 验证码 / 账号密码 / 进入游戏 / TapTap），
+/// macOS 版登录页是「点击进入游戏 / 切换账号」。这类画面虽然归为 Game，但并不是「已经在游戏里」，
+/// 不能因此让监控休眠，否则随后排队时不会提醒。实测文案来自 Windows 客户端「Zenless Zone Zero Cloud.exe」登录页。
+let loginPageKeywords = ["登录", "登入", "验证码", "扫码", "账号密码", "输入手机号",
+                         "点击进入游戏", "点击进入", "点击任意处", "点击屏幕", "切换账号",
+                         "欢迎回来", "保留登录记录", "选择服务器", "点击登录", "TapTap"]
+
+func loginPageSignal(in text: String) -> Bool {
+    loginPageKeywords.contains(where: text.contains)
 }
 
 /// 排队界面消失后，该发哪一种「进入游戏」提醒（纯函数，可单测）
@@ -3565,14 +3602,35 @@ final class Monitor {
                 // 10 分钟内已经为同一次事故响过「已被系统挂起」→ 这次不再发声，只留一条静音横幅（一次事故只响一次）
                 let alreadyRung = guardAlertAt.map { Date().timeIntervalSince($0) < 600 } ?? false
                 let tail = lastCount.map { t("（最后：前方 \($0) 位）", " (last seen: \($0) ahead)") } ?? ""
-                log(t("🛑 排队已中止：识别到「游戏启动失败 / 排队已中止」弹窗 → 已提醒\(alreadyRung ? "（挂起时已响过铃，这次静音）" : "")。多为排队期间游戏窗口不在当前桌面、被 macOS 挂起所致。\(tail)",
-                          "🛑 Queue aborted: the “Launch failed / queue aborted” dialog was detected → alert sent\(alreadyRung ? " (silently — the suspension alert already rang)" : ""). Usually caused by the game window being off-screen and suspended by macOS. \(tail)"))
+                // 按云·绝区零 3.4 客户端真实文案区分中止原因（用户退出 / 其他设备 / 人数已满 / 一般中止）
+                let reason = queueAbortReason(of: text)
+                let title: String, message: String, why: String
+                switch reason {
+                case .userExit:
+                    title = t("云·绝区零 已退出排队", "ZZZ Cloud · Queue exited")
+                    message = t("画面显示已退出排队，本次排队结束。", "The screen shows you left the queue; this queue session has ended.")
+                    why = t("已退出排队", "left the queue")
+                case .otherDevice:
+                    title = t("云·绝区零 排队已中止（账号在其他设备排队）", "ZZZ Cloud · Queue aborted (queued on another device)")
+                    message = t("账号已在其他设备开始排队，当前设备已退出排队。", "This account started queueing on another device; this device left the queue.")
+                    why = t("账号在其他设备开始排队", "queued on another device")
+                case .full:
+                    title = t("云·绝区零 无法排队（排队人数已满）", "ZZZ Cloud · Cannot queue (queue is full)")
+                    message = t("当前处于游戏高峰期，排队人数已满或等待时间过长，请稍后重试。", "Peak hours: the queue is full or the wait is too long — please try again later.")
+                    why = t("排队人数已满/等待过长", "queue full / wait too long")
+                case .aborted:
+                    title = t("云·绝区零 排队已中止 ⚠️", "ZZZ Cloud · Queue aborted ⚠️")
+                    message = t("游戏提示「游戏启动失败 / 排队已中止」，需要重新排队。",
+                                "The game shows “Launch failed / queue aborted” — please queue again.")
+                    why = t("游戏启动失败/排队已中止", "launch failed / queue aborted")
+                }
+                let hint = reason == .aborted ? t("多为排队期间游戏窗口不在当前桌面、被 macOS 挂起所致。", "Usually caused by the game window being off-screen and suspended by macOS.") : ""
+                log(t("🛑 排队已中止（原因：\(reason.rawValue)）：识别到「\(why)」→ 已提醒\(alreadyRung ? "（挂起时已响过铃，这次静音）" : "")。\(hint)\(tail)",
+                      "🛑 Queue aborted (reason: \(reason.rawValue)): detected “\(why)” → alert sent\(alreadyRung ? " (silently — the suspension alert already rang)" : ""). \(hint)\(tail)"))
                 await MainActor.run {
-                    let title = t("云·绝区零 排队已中止 ⚠️", "ZZZ Cloud · Queue aborted ⚠️")
-                    let message = t("游戏提示「游戏启动失败 / 排队已中止」，需要重新排队。",
-                                    "The game shows “Launch failed / queue aborted” — please queue again.") + tail
-                    if alreadyRung { showSilentBanner(title: title, message: message) }
-                    else { deliverNotification(title: title, message: message) }
+                    let fullMessage = message + tail
+                    if alreadyRung { showSilentBanner(title: title, message: fullMessage) }
+                    else { deliverNotification(title: title, message: fullMessage) }
                 }
             }
             seenQueue = false
@@ -3672,9 +3730,9 @@ final class Monitor {
                 if notified {
                     dormant = true   // 手动唤醒的那一轮：仍确认在游戏中 → 回到休眠
                     log(t("🎮 仍在游戏中 → 保持休眠（不截图/OCR）", "🎮 Still in game → staying dormant (no capture/OCR)"))
-                } else if !seenQueue && strongGame {
+                } else if !seenQueue && strongGame && !loginPageSignal(in: text) {
                     // 游戏更新/电脑重启后，监控可能是在「已经进入游戏」的状态下被拉起：
-                    // 连续两次登录页特征就判定已在游戏中，直接休眠，避免每 3 分钟空跑一次 OCR。
+                    // 连续两次命中游戏内锚点就判定已在游戏中，直接休眠，避免每 3 分钟空跑一次 OCR。
                     noQueueGameHits += 1
                     if noQueueGameHits >= 2 {
                         dormant = true
@@ -3683,6 +3741,10 @@ final class Monitor {
                     } else {
                         log(t("🎮 疑似已在游戏中，再确认一次…\(timing)", "🎮 Looks like we are already in game — confirming once more…\(timing)"))
                     }
+                } else if !seenQueue && strongGame {
+                    // 登录页 / 进入游戏页（Windows 版打开后先看到米哈游登录页）：不是「已经在游戏中」，不休眠，等用户登录后继续监控排队
+                    noQueueGameHits = 0
+                    log(t("🔐 登录页 / 进入游戏页（等待进入游戏，继续监控）\(timing)", "🔐 Login / enter-game page (waiting for the game, still monitoring)\(timing)"))
                 } else {
                     noQueueGameHits = 0
                     log("🎮 \(state) " + t("（持续监控中）", "(monitoring)") + "\(timing)")
@@ -3931,6 +3993,91 @@ enum SelfTest {
             ok = ok && pass
             print("  \(pass ? "✅" : "❌") \(name) → \(got)")
         }
+
+        // 来自云·绝区零 3.4 客户端真实文案（v3.4.0 zh-Hans Localizable.strings）
+        print("  —— 客户端真实文案（3.4.0 Localizable.strings）——")
+        let realCases: [(String, ScreenState, String)] = [
+            ("目前正排在第12名, 共有30名玩家正在排队。", .queueing, "正排在第 N 名（旧/备用队列文案）"),
+            ("目前正排在第 12 名 预计等待 3 分钟", .queueing, "正排在第 N 名 + 预计等待"),
+            ("这条队列已排到 5 位，退出后进度会清空", .queueing, "已排到 N 位"),
+            ("快速队列排队中", .queueing, "快速队列排队中"),
+            ("优先排队中…", .queueing, "优先排队中"),
+            ("队列准备中(3s)", .queueing, "队列准备中"),
+            ("您已退出排队", .queueAborted, "用户主动退出排队"),
+            ("账号已在其他设备开始排队，当前设备该账号退出排队", .queueAborted, "账号在其他设备排队"),
+            ("抱歉，当前处于游戏高峰期，排队人数爆满，建议您在非高峰期体验", .queueAborted, "排队人数爆满"),
+            ("当前队列异常，请重新排队，如有问题请联系客服。", .queueAborted, "当前队列异常"),
+            ("游戏启动失败 请重新开启游戏", .queueAborted, "游戏启动失败（请重新开启游戏）"),
+            ("点击任意处开始游戏", .game, "点击任意处开始游戏（登录/进入页）"),
+            ("立即登录 退出登录", .game, "立即登录 / 退出登录"),
+            ("网络不给力，请稍后再试", .game, "网络不给力（不作排队）"),
+            ("连接超时，请更换网络或稍后再试", .game, "连接超时"),
+            ("当前网络较差，建议切换到更流畅的网络。", .game, "当前网络较差"),
+            ("登录已失效，请重新登录", .game, "登录已失效"),
+            ("游戏启动中，黑屏时间可能较长，请耐心等待~", .game, "游戏启动中"),
+        ]
+        for (text, expected, name) in realCases {
+            let got = classify(text)
+            let pass = got == expected
+            ok = ok && pass
+            print("  \(pass ? "✅" : "❌") 真实文案·\(name) → \(got)（期望 \(expected)）")
+        }
+        let cnt1 = extractQueueCount(items: [OCRItem(text: "目前正排在第12名, 共有30名玩家正在排队。",
+                                                   box: CGRect(x: 0.3, y: 0.5, width: 0.4, height: 0.03))])
+        let passCnt1 = cnt1 == 12
+        ok = ok && passCnt1
+        print("  \(passCnt1 ? "✅" : "❌") 真实文案·「正排在第12名」人数 → \(cnt1.map(String.init) ?? "nil")")
+        let cnt2 = extractQueueCount(items: [OCRItem(text: "这条队列已排到 5 位，退出后进度会清空",
+                                                    box: CGRect(x: 0.3, y: 0.5, width: 0.4, height: 0.03))])
+        let passCnt2 = cnt2 == 5
+        ok = ok && passCnt2
+        print("  \(passCnt2 ? "✅" : "❌") 真实文案·「已排到 5 位」人数 → \(cnt2.map(String.init) ?? "nil")")
+        let etaReal = extractQueueETA(items: [OCRItem(text: "目前正排在第 12 名 预计等待 3 分钟",
+                                                     box: CGRect(x: 0.3, y: 0.5, width: 0.4, height: 0.03))])
+        let passEtaReal = etaReal == "3 分钟"
+        ok = ok && passEtaReal
+        print("  \(passEtaReal ? "✅" : "❌") 真实文案·「预计等待 3 分钟」→ \(etaReal ?? "nil")")
+        let netRealCases: [(String, Bool)] = [
+            ("网络不给力，请稍后再试", true),
+            ("当前网络异常,请稍后重试", true),
+            ("服务器出现异常，请稍后重试", true),
+            ("网络已恢复", false),
+        ]
+        for (text, wantHit) in netRealCases {
+            let hit = networkPrompt(in: text)
+            let pass = (hit != nil) == wantHit
+            ok = ok && pass
+            print("  \(pass ? "✅" : "❌") 真实文案·网络提示「\(text)」→ \(hit.map { "命中「\($0)」" } ?? "不命中")")
+        }
+        let abortReasonCases: [(String, QueueAbortReason)] = [
+            ("您已退出排队", .userExit),
+            ("账号已在其他设备开始排队", .otherDevice),
+            ("排队人数爆满", .full),
+            ("排队已中止，后台排队或设备息屏可能导致网络断开", .aborted),
+        ]
+        for (text, want) in abortReasonCases {
+            let got = queueAbortReason(of: text)
+            let pass = got == want
+            ok = ok && pass
+            print("  \(pass ? "✅" : "❌") 真实文案·中止原因「\(text.prefix(12))」→ \(got.rawValue)（期望 \(want.rawValue)）")
+        }
+        print("  —— Windows 版客户端（云·绝区零 PC：Zenless Zone Zero Cloud.exe）——")
+        let winLoginText = "进入游戏 账号密码 TapTap 输入手机号 验证码 发送 保留登录记录 已同意《用户协议》和《隐私政策》 +86"
+        let winLoginState = classify(winLoginText)
+        let passWinLogin = winLoginState == .game && gameStrongKeywords.contains(where: winLoginText.contains) && loginPageSignal(in: winLoginText)
+        ok = ok && passWinLogin
+        print("  \(passWinLogin ? "✅" : "❌") Windows 登录页 → 状态「\(winLoginState)」/ 强游戏锚点命中 / 登录页信号=真（不会误判为已在游戏中而休眠）")
+        let winQueueErr = classify("云游戏排队异常 确定")
+        let passWinQueueErr = winQueueErr == .queueAborted
+        ok = ok && passWinQueueErr
+        print("  \(passWinQueueErr ? "✅" : "❌") Windows 文案「云游戏排队异常」→ \(winQueueErr)（期望 Queue aborted）")
+        let passMacLogin = loginPageSignal(in: "点击进入游戏 切换账号 适龄提示 16+")
+        let passInGame = !loginPageSignal(in: "云·绝区零 游戏内 任务完成 获得奖励 退出副本")
+        let passQueuePopup = !loginPageSignal(in: "免费时长队列 前方2025人在排 约等122分钟 排队中 退出排队")
+        ok = ok && passMacLogin && passInGame && passQueuePopup
+        print("  \(passMacLogin ? "✅" : "❌") macOS 登录页 → 登录页信号=真")
+        print("  \(passInGame ? "✅" : "❌") 游戏内画面 → 登录页信号=假")
+        print("  \(passQueuePopup ? "✅" : "❌") 排队弹窗 → 登录页信号=假")
 
         print("  —— 日志脱敏（账号 ID 不落盘）——")
         let masked1 = maskSensitive("通行证ID：423233042 全端支持")

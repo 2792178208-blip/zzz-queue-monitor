@@ -12,3 +12,10 @@ logs/
 
 # macOS
 .DS_Store
+
+# Windows 版构建产物
+windows/src/**/bin/
+windows/src/**/obj/
+windows/tests/**/bin/
+windows/tests/**/obj/
+windows/dist/
